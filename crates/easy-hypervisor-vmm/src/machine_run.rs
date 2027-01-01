@@ -1400,7 +1400,12 @@ impl MicroVm {
                                     .and_then(|v| v.parse::<u64>().ok())
                                     .unwrap_or(0);
                                 let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                                let pr = unsafe { libc::poll(&mut pfd, 1, if coalesce_us > 0 { 50 } else { -1 }) };
+                                let poll_ms: i32 = if coalesce_us > 0 {
+                                    ((coalesce_us + 999) / 1000).max(1) as i32
+                                } else {
+                                    -1
+                                };
+                                let pr = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
                                 if pr < 0 {
                                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
                                     break;
