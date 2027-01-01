@@ -575,8 +575,12 @@ impl VirtioNetMmio {
         // frame is not ARP/DHCP (the general path would just drop it). Serves it without the
         // batch Vec take/restore or the per-chain Vec allocation, then pumps RX as usual.
         if let Some(true) = self.process_tx_single_fast(pair, mem) {
-            let rx_used = self.pump_all_rx(mem);
+            // QEMU parity: virtio_net_flush_tx() calls virtio_notify(vdev, tx_vq) per packet
+            // right after virtqueue_push (used_event/signalled_used gated), not once at the end
+            // of the whole batch. Signal the TX completion here (the PCI path writes the direct
+            // irqfd with the same EVENT_IDX check) so the guest can re-kick immediately.
             self.raise_interrupt_q(mem, tx_q, prev_used);
+            let rx_used = self.pump_all_rx(mem);
             return (true, rx_used);
         }
         // Reuse ONE frame buffer across the batch (frames are consumed synchronously below, so no
@@ -717,12 +721,15 @@ impl VirtioNetMmio {
         self.queues[tx_q] = ring;
         any_used |= drained.any_used;
         self.publish_avail_event(mem, tx_q);
+        if drained.any_used {
+            // QEMU parity: notify after each flush pass (virtio_notify is used_event gated).
+            self.raise_interrupt_q(mem, tx_q, prev_used);
+        }
         if !self.queues[tx_q].has_pending(mem) {
             break;
         }
         }
         let rx_used = self.pump_all_rx(mem);
-        self.raise_interrupt_q(mem, tx_q, prev_used);
         (any_used, rx_used)
     }
 
