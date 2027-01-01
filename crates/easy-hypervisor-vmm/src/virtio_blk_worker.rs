@@ -907,6 +907,12 @@ fn worker_main(
                 }
                 if kicked { continue; }
             }
+            // NOTE: a similar spin after a completed qd1 request (posted && inflight empty)
+            // was tried and REVERTED: spinning for the next kick right after writing the
+            // completion irqfd blocked the worker from reaching the loop top to service a
+            // notify that had already been consumed by the spin (the OVMF/boot path hung in
+            // local testing). The <=2-in-flight CQ spin above is the only safe place to spin
+            // because it checks the notify fd before blocking.
         }
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
