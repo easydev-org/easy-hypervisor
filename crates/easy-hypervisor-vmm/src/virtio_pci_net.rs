@@ -282,7 +282,16 @@ impl VirtioPciNet {
     };
     let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
     let _ = rx_q;
-    let prev_rx_all = self.rx_used_snapshot();
+    // Snapshot the RX used indices in a fixed inline array (no per-kick Vec allocation; the old
+    // rx_used_snapshot() allocated on every TX notify). Must always be taken: a TX notify can
+    // deliver loopback replies on the RX queue inside process_tx, and the RX completion irqfd is
+    // written from the comparison below (skipping it lost RX interrupts: NETRX recv=0).
+    let n_rx = self.active_rx_queues();
+    let mut prev_rx_buf = [0u16; 8];
+    for p in 0..n_rx {
+        prev_rx_buf[p] = self.core.queues[p * 2].indices().1;
+    }
+    let prev_rx_all: &[u16] = &prev_rx_buf[..n_rx];
     if idx < n_data {
         if idx % 2 == 1 {
             let (t, _r) = self.core.process_tx(idx / 2, mem);
