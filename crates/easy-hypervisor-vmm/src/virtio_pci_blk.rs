@@ -268,7 +268,7 @@ impl VirtioPciBlk {
             self.device_feature_select,
             self.num_queues,
             self.iommu.is_some(),
-            true,
+            crate::virtio_core::packed_offer(),
         );
         f
     }
@@ -904,7 +904,7 @@ impl VirtioPciBlk {
                 }
                 #[cfg(unix)]
                 if let Some(p) = self.blk_proc.as_ref() { p.set_evio(evio); }
-                if self.driver_features & (1u64 << 34) != 0 {
+                if self.driver_features & (1u64 << 34) != 0 && crate::virtio_core::packed_offer() {
                     let mut any = false;
                     for q in self.queues.iter_mut() {
                         if !q.packed {

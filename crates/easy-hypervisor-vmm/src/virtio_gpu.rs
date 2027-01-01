@@ -200,14 +200,16 @@ impl GpuCore {
     pub fn device_features(&self, sel: u32) -> u32 {
         match sel {
             0 => 1u32 << GPU_F_EDID, // EDID only (2D is the base; no VIRGL/BLOB/UUID)
-            1 => 1 | (1 << 2) | crate::virtio_core::evio_offer(), // VERSION_1 + PACKED + evio bits
+            1 => 1
+                | if crate::virtio_core::packed_offer() { 1 << 2 } else { 0 }
+                | crate::virtio_core::evio_offer(), // VERSION_1 (+PACKED if EHYP_PACKED) + evio bits
             _ => 0,
         }
     }
 
     /// Switch all queues to packed layout once VIRTIO_F_RING_PACKED (bit 34) is negotiated.
     pub fn negotiate_packed(&mut self) {
-        if self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
+        if crate::virtio_core::packed_offer() && self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
             for q in self.queues.iter_mut() {
                 q.set_packed();
             }
@@ -907,7 +909,9 @@ mod tests {
             "EDID offered"
         );
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
-        assert_eq!(rd(&d, DEVICE_FEATURES), 1 | (1 << 2), "VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED");
+        // QEMU's packed property defaults to false: a default ehyp device offers VERSION_1 only
+        // (RING_PACKED is advertised when EHYP_PACKED is set).
+        assert_eq!(rd(&d, DEVICE_FEATURES), 1, "VIRTIO_F_VERSION_1 (no packed by default, like QEMU)");
     }
 
     fn run_cmd(d: &mut VirtioGpuMmio, m: &GuestMemoryMmap, cmd: &[u8]) -> Vec<u8> {

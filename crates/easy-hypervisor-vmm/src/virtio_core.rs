@@ -57,6 +57,14 @@ pub fn set_evio_offer(word1: u32) {
     EVIO_OFFER.store(word1 & (EVIO_F_MANAGED | EVIO_F_SHMEM | EVIO_F_HOST_EVENTS), std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether VIRTIO_F_RING_PACKED is offered by default. QEMU's `packed` property defaults to
+/// false for every virtio device (virtio-pci/virtio.h DEFINE_PROP_BIT64("packed", ..., false)),
+/// so a default ehyp VM must not advertise bit 34 either; Linux then uses split rings like it
+/// does under QEMU. Set EHYP_PACKED=1 to offer packed (the evio driver negotiates it).
+pub fn packed_offer() -> bool {
+    std::env::var_os("EHYP_PACKED").is_some()
+}
+
 pub fn evio_offer() -> u32 {
     EVIO_OFFER.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -270,7 +278,7 @@ impl<D: VirtioDevice> DevInfo for D {
     }
     fn features_word(&self, sel: u32) -> u32 {
         let mut w = VirtioDevice::features_word(self, sel);
-        if sel == 1 && self.supports_packed() {
+        if sel == 1 && self.supports_packed() && packed_offer() {
             w |= 1 << 2; // VIRTIO_F_RING_PACKED = feature bit 34
         }
         w
@@ -324,7 +332,7 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         let outcome = virtio_mmio::write(&mut self.tp, self.inner.queues_mut(), nq, off, data);
         // Packed ring negotiation (VIRTIO_F_RING_PACKED = bit 34 = word 1 bit 2): when the driver
         // selects it, switch every queue to the packed layout before it programs the rings.
-        if self.inner.supports_packed() && self.tp.driver_features & (1u64 << 34) != 0 {
+        if self.inner.supports_packed() && packed_offer() && self.tp.driver_features & (1u64 << 34) != 0 {
             let mut any = false;
             for q in self.inner.queues_mut().iter_mut() {
                 if !q.packed {
@@ -603,7 +611,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
             used: q.used,
         };
         let mut dfw = self.inner.features_word(self.device_feature_select);
-        if self.device_feature_select == 1 && self.inner.supports_packed() {
+        if self.device_feature_select == 1 && self.inner.supports_packed() && packed_offer() {
             dfw |= 1 << 2; // VIRTIO_F_RING_PACKED (bit 34)
         }
         if self.device_feature_select == 1 && self.inner.kind().is_some() {
@@ -633,7 +641,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 } else {
                     self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
                 }
-                if self.inner.supports_packed() && self.driver_features & (1u64 << 34) != 0 {
+                if self.inner.supports_packed() && packed_offer() && self.driver_features & (1u64 << 34) != 0 {
                     for q in self.inner.queues_mut().iter_mut() {
                         if !q.packed {
                             q.set_packed();

@@ -323,7 +323,7 @@ impl VirtioNetMmio {
 
     /// Switch all queues to packed layout once VIRTIO_F_RING_PACKED (bit 34) is negotiated.
     pub(crate) fn negotiate_packed(&mut self) {
-        if self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
+        if crate::virtio_core::packed_offer() && self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
             for q in self.queues.iter_mut() {
                 q.set_packed();
             }

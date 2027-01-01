@@ -832,6 +832,13 @@ fn worker_main(
         // non-EVENT_IDX drivers (evio) get one interrupt per batch. This is the SINGLE irq site:
         // the old tail block wrote the direct irqfd a second time when the ring emptied, doubling
         // the interrupt count (measured 19540 vs QEMU 14004 over the 9 iobench runs).
+        // QEMU parity: after processing, virtio_queue_set_notification(vq, 1) writes
+        // avail_event = vring_avail_idx(vq) so the driver's vring_need_event() keeps kicking the
+        // queue. Without this the split ring's avail_event stayed 0 and the guest stopped
+        // kicking after the first request (MEASURED: split-ring boot hung after [vda]).
+        if shared.event_idx.load(Ordering::Acquire) && q.ready && q.avail != 0 {
+            q.publish_avail_event(&*mem);
+        }
         if posted {
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
