@@ -1565,6 +1565,12 @@ impl Devices {
                 self.pci_intx_level.resize(nslots, false);
             }
             let mut new_pirq = [false; crate::pirq::MAX_PIRQS];
+            // Per-PIRQ: some device on this line newly asserted its INTx this pass (false->true
+            // on its own pci_intx_level), even if the shared PIRQ was already high because
+            // another device on the same line asserted earlier. Such an edge must still be
+            // delivered to the guest (level re-trigger), otherwise a device that asserts while
+            // a sibling on the same PIRQ is already high is never serviced.
+            let mut newly_asserted_pirq = [false; crate::pirq::MAX_PIRQS];
             if let Some(br) = self.pci.as_mut() {
                 for (si, slot) in br.slots.iter_mut().enumerate() {
                     // Let the device update its ack/deassert state (ISR reads, NVMe INTMC, ...).
@@ -1579,10 +1585,14 @@ impl Devices {
                     // Gate on the pin (device INTx wiring); `intx_level()` already accounts
                     // for the IRQ policy, MSI/MSI-X state and the line's level.
                     let lvl = pin != 0 && !intx_disabled && slot.dev_obj.intx_level();
+                    let was = self.pci_intx_level[si];
                     self.pci_intx_level[si] = lvl;
                     if lvl {
                         let pri = crate::pirq::pirq_for(scheme.unwrap(), slot.dev, pin - 1);
                         new_pirq[pri as usize] = true;
+                        if !was {
+                            newly_asserted_pirq[pri as usize] = true;
+                        }
                     }
                 }
             }
@@ -1613,11 +1623,19 @@ impl Devices {
             if scheme == Some(crate::pirq::Scheme::Ich9) {
                 for pri in 0..crate::pirq::MAX_PIRQS {
                     let high = new_pirq[pri];
+                    let apic_gsi = crate::pirq::PirqRegs::apic_gsi(pri);
                     if high == old_pirq[pri] {
                         // Lines are level-triggered; no transition means nothing new to deliver.
+                        // EXCEPTION: a different device sharing this PIRQ newly asserted its
+                        // INTx while the line was already high (e.g. virtio-blk slot 2 and
+                        // dev 14 slot 9 share PIRQ 6 on q35). The guest has not acknowledged
+                        // this device's interrupt yet, so re-trigger the line for it.
+                        if high && newly_asserted_pirq[pri] {
+                            self.inject_irq(apic_gsi, false, ctx);
+                            self.inject_irq(apic_gsi, true, ctx);
+                        }
                         continue;
                     }
-                    let apic_gsi = crate::pirq::PirqRegs::apic_gsi(pri);
                     self.inject_irq(apic_gsi, high, ctx);
                 }
             }
