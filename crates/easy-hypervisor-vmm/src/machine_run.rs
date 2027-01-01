@@ -1407,9 +1407,34 @@ impl MicroVm {
                                 }
                             }
                             drop(d);
-                            // The completion irqfd was already written by service_kick (with
-                            // EVENT_IDX the driver batches kicks, so no idle coalescing window is
-                            // needed); the loop blocks in read(fd) at the top until the next kick.
+                            // ADAPTIVE BUSY-POLL (qemu iothread-style): the guest's per-frame
+                            // send->completion->next-kick round trip wakes this worker once per
+                            // frame. Under nested KVM that wake (eventfd + futex + vCPU kick)
+                            // costs ~10+ us, which is the whole net TX gap in CI (ehyp 150-900k
+                            // vs qemu 1.5M pps; qemu's iothread spins while the queue is busy).
+                            // Stay hot for a short window after each kick: poll(fd, 0) then
+                            // poll(fd, SPIN_US) for a few rounds; if the queue stays quiet,
+                            // fall back to the blocking poll(-1) above. The window is
+                            // bounded so an idle NIC still sleeps (no 100% CPU spin).
+                            let spin_us = crate::envcfg::get("EHYP_NET_SPIN_US")
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(2000);
+                            if spin_us > 0 {
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_micros(spin_us);
+                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                                loop {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline { break; }
+                                    let left = deadline.duration_since(now).as_micros().min(200) as i32;
+                                    let rc = unsafe { libc::poll(&mut pfd, 1, left.max(1)) };
+                                    if rc > 0 && pfd.revents & libc::POLLIN != 0 {
+                                        // Kick arrived: loop back to the blocking read at the
+                                        // top, which drains the eventfd and services the queue.
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     })
                     .ok();
