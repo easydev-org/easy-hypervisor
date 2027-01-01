@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Same-runner benchmark: ehyp native virtio devices vs QEMU on the SAME Linux guest.
+
+Runs on one machine/runner (e.g. GitHub-hosted ubuntu-24.04 with nested KVM): for every round the
+ehyp run and the QEMU run are back-to-back, so host load affects both equally. Both VMMs use the
+same guest kernel + initrd (inside the disk's ESP), the same q35/OVMF shape, 2 GiB, 1 vCPU, and
+the same user-visible CPU model (ehyp default = Skylake-Client-v4; QEMU -cpu Skylake-Client-v4).
+
+Guest benchmark tools (static binaries in the initrd, run by /init after boot):
+  iobench   /dev/vda  O_DIRECT 4K/64K rand/seq read/write qd1/8/16
+  rngbench  /dev/hwrng
+  netbench  eth0 AF_PACKET TX 64B frames
+  netrx     eth0 loopback RX
+  sndfair   ALSA playback pacing (wall time + CPU%)
+  devbench  gpu /dev/fb0 flush, serial vport, input, balloon
+
+Usage:
+  bench_native.py --disk disk.raw --ehyp dist/ehyp --rounds 3
+
+Prints a per-round line and a final median table (ehyp vs qemu + ratio).
+"""
+import argparse, json, pathlib, re, shutil, signal, statistics, subprocess, sys, tempfile, time
+
+METRICS = [
+    "rand_r4k_qd1", "rand_r4k_qd8", "rand_r4k_qd16",
+    "seq_r64k_qd1", "rand_r64k_qd8", "rand_r64k_qd16",
+    "rand_w4k_qd1", "seq_w64k_qd1",
+    "rng_mib_s", "net_tx_pps", "netrx_pps",
+    "snd_wall_s", "snd_cpu_pct", "gpu_mib_s", "serial_bytes_s",
+]
+
+
+def find_ovmf():
+    code = vars_ = None
+    for d in ("/usr/share/OVMF", "/usr/share/ovmf", "/usr/share/qemu"):
+        for c in ("OVMF_CODE_4M.fd", "OVMF_CODE.fd"):
+            p = pathlib.Path(d) / c
+            if code is None and p.is_file():
+                code = str(p)
+        for v in ("OVMF_VARS_4M.fd", "OVMF_VARS.fd"):
+            p = pathlib.Path(d) / v
+            if vars_ is None and p.is_file():
+                vars_ = str(p)
+    return code, vars_
+
+
+def combined_ovmf(code_path, vars_path, out):
+    """Build a single OVMF flash image (VARS at start, CODE at the top) for qemu -bios."""
+    code = pathlib.Path(code_path).read_bytes()
+    vars_ = pathlib.Path(vars_path).read_bytes()
+    need = len(vars_) + len(code)
+    total = 1 << 20
+    while total < need and total < (4 << 20):
+        total <<= 1
+    img = bytearray([0xFF]) * total
+    img[0:len(vars_)] = vars_
+    img[total - len(code):] = code
+    pathlib.Path(out).write_bytes(bytes(img))
+    return str(out)
+
+
+def ehyp_toml(work, disk, code, vars_, vport_console, vport_fileos, serial):
+    return f'''machine = "q35"
+memory_mib = 2048
+vcpus = 1
+work_dir = "{work}/wd"
+serial_log = "{serial}"
+[firmware]
+code = "{code}"
+vars = "{vars_}"
+[[disks]]
+path = "{disk}"
+overlay = false
+[storage]
+controller = "virtio-blk"
+[display]
+device = "virtio-gpu"
+width = 1280
+height = 800
+sercon = true
+[acpi]
+tables = true
+[irq]
+allow_msi = true
+allow_intx_fallback = true
+[network]
+device = "virtio-net"
+[virtio]
+evio_offer = true
+[virtio.rng]
+enabled = true
+[virtio.balloon]
+enabled = true
+[virtio.input]
+enabled = true
+[virtio.evio-channel]
+enabled = true
+listen = "evrp:"
+[virtio.evio-shmem]
+enabled = true
+size_mib = 16
+[virtio.snd]
+enabled = true
+sink = "dummy"
+[virtio.serial]
+enabled = true
+[[virtio.serial.port]]
+name = "console"
+backend = "console"
+[[virtio.serial.port]]
+name = "fileos"
+backend = "file:{vport_fileos}"
+'''
+
+
+def qemu_cmd(qemu, work, disk, ovmf_combined, vport_console, vport_fileos, serial):
+    return [
+        qemu, "-enable-kvm", "-cpu", "Skylake-Client-v4", "-m", "2048", "-smp", "1",
+        "-machine", "q35", "-bios", ovmf_combined,
+        "-drive", f"file={disk},if=none,format=raw,id=hd0,aio=io_uring",
+        "-object", "iothread,id=io0",
+        "-device", "virtio-blk-pci,drive=hd0,bootindex=1,iothread=io0",
+        "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
+        "-device", "virtio-rng-pci", "-device", "virtio-balloon-pci",
+        "-device", "virtio-gpu-pci,xres=1280,yres=800",
+        "-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci",
+        "-audiodev", "none,id=snd0", "-device", "virtio-sound-pci,audiodev=snd0",
+        "-device", "virtio-serial-pci,id=vs",
+        "-chardev", f"file,id=c0,path={vport_console}",
+        "-device", "virtserialport,bus=vs.0,chardev=c0,name=console",
+        "-chardev", f"file,id=c1,path={vport_fileos}",
+        "-device", "virtserialport,bus=vs.0,chardev=c1,name=fileos",
+        "-nographic", "-monitor", "none", "-serial", f"file:{serial}", "-display", "none",
+    ]
+
+
+def parse_metrics(serial_text):
+    s = serial_text.replace("\r", "")
+    s = re.sub(r"\x1b\[[0-9;?=]*[A-Za-z]", "", s)
+    out = {}
+    for l in s.splitlines():
+        l = l.strip()
+        if l.startswith("IOBENCH NATIVE"):
+            m = re.match(r"IOBENCH NATIVE (\S+) .*iops=(\d+)", l)
+            if m and m.group(1) in METRICS:
+                out[m.group(1)] = int(m.group(2))
+        elif l.startswith("RNGBENCH"):
+            m = re.search(r"mib_s=([0-9.]+)", l)
+            if m:
+                out["rng_mib_s"] = float(m.group(1))
+        elif l.startswith("NETBENCH"):
+            m = re.search(r"pps=(\d+)", l)
+            if m:
+                out["net_tx_pps"] = int(m.group(1))
+        elif l.startswith("NETRX"):
+            m = re.search(r"pps=(\d+)", l)
+            if m:
+                out["netrx_pps"] = int(m.group(1))
+        elif l.startswith("SNDFAIR") and "wall=" in l:
+            m1 = re.search(r"wall=([0-9.]+)s", l)
+            m2 = re.search(r"cpu_pct=([0-9.]+)%", l)
+            if m1:
+                out["snd_wall_s"] = float(m1.group(1))
+            if m2:
+                out["snd_cpu_pct"] = float(m2.group(1))
+        elif l.startswith("DEVBENCH NATIVE gpu"):
+            m = re.search(r"mib_s=([0-9.]+)", l)
+            if m:
+                out["gpu_mib_s"] = float(m.group(1))
+        elif l.startswith("DEVBENCH NATIVE serial"):
+            m = re.search(r"bytes_s=(\d+)", l)
+            if m:
+                out["serial_bytes_s"] = int(m.group(1))
+    out["_done"] = "NATIVE_BENCH_DONE" in s
+    return out
+
+
+def run_once(vmm, args, workroot, round_idx):
+    work = workroot / f"{vmm}-r{round_idx}"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    (work / "wd").mkdir()
+    disk = work / "disk.raw"
+    shutil.copyfile(args.disk, disk)
+    serial = work / "serial.log"
+    vp_c = work / "vport-console.log"
+    vp_f = work / "vport-fileos.log"
+    log = open(work / "run.log", "wb")
+    t0 = time.time()
+    if vmm == "ehyp":
+        shutil.copyfile(args.ovmf_vars, work / "vars.fd")
+        toml = ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial)
+        (work / "machine.toml").write_text(toml)
+        cmd = [args.ehyp, "run", "--config", str(work / "machine.toml")]
+    else:
+        cmd = qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial)
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        if serial.exists():
+            try:
+                if "NATIVE_BENCH_DONE" in serial.read_text(errors="replace"):
+                    break
+            except Exception:
+                pass
+        time.sleep(0.3)
+    t1 = time.time()
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait()
+    log.close()
+    text = serial.read_text(errors="replace") if serial.exists() else ""
+    m = parse_metrics(text)
+    m["_vmm"] = vmm
+    m["_wall_s"] = round(t1 - t0, 1)
+    m["_serial_path"] = str(serial)
+    return m
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--disk", required=True)
+    ap.add_argument("--ehyp", default="dist/ehyp")
+    ap.add_argument("--qemu", default="qemu-system-x86_64")
+    ap.add_argument("--ovmf-code", default=None)
+    ap.add_argument("--ovmf-vars", default=None)
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--work", default=None)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+    code, vars_ = args.ovmf_code, args.ovmf_vars
+    if not code or not vars_:
+        c2, v2 = find_ovmf()
+        code = code or c2
+        vars_ = vars_ or v2
+    if not code or not vars_:
+        sys.exit(f"OVMF not found (code={code} vars={vars_})")
+    args.ovmf_code, args.ovmf_vars = code, vars_
+    workroot = pathlib.Path(args.work or tempfile.mkdtemp(prefix="bench-native-"))
+    workroot.mkdir(parents=True, exist_ok=True)
+    args.ovmf_qemu = combined_ovmf(code, vars_, workroot / "qemu-ovmf.fd")
+    print(f"ehyp={args.ehyp} qemu={args.qemu} code={code} vars={vars_} work={workroot}", flush=True)
+
+    results = {"ehyp": [], "qemu": []}
+    for r in range(args.rounds):
+        for vmm in ("ehyp", "qemu"):
+            m = run_once(vmm, args, workroot, r)
+            results[vmm].append(m)
+            print(f"round {r} {vmm}: done={m.get('_done')} wall={m['_wall_s']}s " +
+                  " ".join(f"{k}={m[k]}" for k in METRICS if k in m), flush=True)
+
+    print("\n=== medians (same-runner, interleaved rounds) ===")
+    print(f"{'metric':<16}{'ehyp':>12}{'qemu':>12}{'ratio':>9}  (n_ehyp, n_qemu)")
+    summary = {"rounds": args.rounds, "ehyp": [], "qemu": [], "medians": {}}
+    summary["ehyp"] = [{k: v for k, v in m.items() if not k.startswith("_")} for m in results["ehyp"]]
+    summary["qemu"] = [{k: v for k, v in m.items() if not k.startswith("_")} for m in results["qemu"]]
+    for k in METRICS:
+        a = [m[k] for m in results["ehyp"] if k in m]
+        b = [m[k] for m in results["qemu"] if k in m]
+        if not a or not b:
+            continue
+        ma, mb = statistics.median(a), statistics.median(b)
+        ratio = (ma / mb) if mb else float("nan")
+        summary["medians"][k] = {"ehyp": ma, "qemu": mb, "ratio": round(ratio, 3)}
+        print(f"{k:<16}{ma:>12.1f}{mb:>12.1f}{ratio:>8.2f}x  ({len(a)}, {len(b)})")
+    if args.out:
+        pathlib.Path(args.out).write_text(json.dumps(summary, indent=2))
+        print("wrote", args.out)
+
+
+if __name__ == "__main__":
+    main()

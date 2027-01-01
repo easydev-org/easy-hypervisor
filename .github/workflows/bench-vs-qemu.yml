@@ -1,0 +1,132 @@
+name: bench-vs-qemu
+
+# Same-runner benchmark: ehyp native virtio devices vs QEMU on the SAME Linux guest.
+#
+# Runs on a standard GitHub-hosted x86_64 runner (ubuntu-24.04, nested /dev/kvm). For every round
+# ehyp and QEMU run back-to-back on this one machine, same disk, same q35/OVMF shape, same CPU
+# model (ehyp Skylake-Client-v4 / QEMU -cpu Skylake-Client-v4), so host load hits both equally.
+# Guests: Linux with all 8 native virtio devices (blk, net, rng, gpu, snd, input, serial, balloon);
+# the initrd runs iobench / netbench / netrx / rngbench / sndfair / devbench and prints markers.
+#
+# Trigger: workflow_dispatch (manual) or push to the branch when the workflow file changes.
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "interleaved rounds (each = ehyp then QEMU)"
+        default: "3"
+      ehyp_bin:
+        description: "path to a prebuilt ehyp (blank = build from source)"
+        required: false
+        default: ""
+  push:
+    paths:
+      - ".github/workflows/bench-vs-qemu.yml"
+      - "bench/ci/bench_native.py"
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: bench-vs-qemu-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  bench:
+    name: "ehyp vs qemu (same runner, Linux native virtio)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: enable /dev/kvm for the runner user
+        run: |
+          set -euo pipefail
+          echo "KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"" \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_amd 2>/dev/null || true
+          test -c /dev/kvm || { echo "::error::no /dev/kvm on this runner"; exit 1; }
+          ls -l /dev/kvm; nproc; uname -a
+
+      - name: apt deps (qemu, ovmf, zstd, build toolchain)
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure* || true
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf zstd protobuf-compiler build-essential pkg-config musl-tools nasm
+          qemu-system-x86_64 --version | head -1
+          ls -l /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd
+
+      - name: rust toolchain + musl target
+        if: ${{ github.event.inputs.ehyp_bin == '' || github.event.inputs.ehyp_bin == null }}
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          rustc --version; cargo --version
+
+      - name: cargo cache
+        if: ${{ github.event.inputs.ehyp_bin == '' || github.event.inputs.ehyp_bin == null }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-bench-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-bench-
+
+      - name: build static ehyp
+        if: ${{ github.event.inputs.ehyp_bin == '' || github.event.inputs.ehyp_bin == null }}
+        run: sh scripts/build-static.sh
+
+      - name: fetch benchmark guest disk from GHCR
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bench"
+          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easy-hypervisor-os bench-linux-disk \
+            "$RUNNER_TEMP/bench/disk.raw.zst"
+          zstd -d --sparse -f "$RUNNER_TEMP/bench/disk.raw.zst" -o "$RUNNER_TEMP/bench/disk.raw"
+          ls -la "$RUNNER_TEMP/bench/disk.raw"
+
+      - name: run same-runner benchmark (ehyp vs qemu, interleaved)
+        env:
+          EHYP_BIN: ${{ github.event.inputs.ehyp_bin || format('{0}/dist/ehyp', github.workspace) }}
+        run: |
+          set -euo pipefail
+          ROUNDS="${{ github.event.inputs.rounds || '3' }}"
+          python3 -u bench/ci/bench_native.py \
+            --disk "$RUNNER_TEMP/bench/disk.raw" \
+            --ehyp "$EHYP_BIN" \
+            --rounds "$ROUNDS" \
+            --timeout 300 \
+            --work "$RUNNER_TEMP/bench/work" \
+            --out "$RUNNER_TEMP/bench/summary.json" | tee "$RUNNER_TEMP/bench/summary.txt"
+          {
+            echo "## ehyp vs QEMU (same GitHub-hosted runner, Skylake-Client-v4, Linux native virtio)"
+            echo
+            echo '```'
+            sed -n '/=== medians/,$p' "$RUNNER_TEMP/bench/summary.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload benchmark results + serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-vs-qemu-results
+          path: |
+            ${{ runner.temp }}/bench/summary.txt
+            ${{ runner.temp }}/bench/summary.json
+            ${{ runner.temp }}/bench/work/*/serial.log
+            ${{ runner.temp }}/bench/work/*/run.log
+          if-no-files-found: ignore
+          retention-days: 30
