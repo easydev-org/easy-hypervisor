@@ -818,17 +818,35 @@ fn worker_main(
         // EVENT_IDX used_event when the guest negotiated it (Linux sets used_event = last_used +
         // 3/4 free in enable_cb_delayed, batching completion interrupts like QEMU ~111/1000 IOs);
         // when the feature is not negotiated (evio drivers) deliver on every batch as before.
+        // Deliver the completion interrupt right after reaping, BEFORE the next submit/reap
+        // pass (deep queues keep the avail ring non-empty, so waiting for the ring-empty tail
+        // delayed the IRQ until the whole burst drained). Honour the driver's EVENT_IDX
+        // used_event when negotiated (Linux sets it so completion interrupts batch like QEMU);
+        // non-EVENT_IDX drivers (evio) get one interrupt per batch. This is the SINGLE irq site:
+        // the old tail block wrote the direct irqfd a second time when the ring emptied, doubling
+        // the interrupt count (measured 19540 vs QEMU 14004 over the 9 iobench runs).
         if posted {
+            shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
             let allow = if shared.event_idx.load(Ordering::Acquire) {
                 q.should_notify_event_idx(&*mem, prev_used, q.indices().1)
             } else {
                 true
             };
-            if direct >= 0 && allow {
-                let one = 1u64.to_ne_bytes();
-                // SAFETY: direct is a live eventfd owned by the VMM; 8-byte eventfd protocol.
-                let _r = unsafe { libc::write(direct, one.as_ptr() as *const _, 8) };
+            if direct >= 0 {
+                if allow {
+                    let one = 1u64.to_ne_bytes();
+                    // SAFETY: direct is a live eventfd owned by the VMM; 8-byte eventfd protocol.
+                    let _r = unsafe { libc::write(direct, one.as_ptr() as *const _, 8) };
+                }
+            } else if irq_fd >= 0 {
+                if allow {
+                    let one = 1u64.to_ne_bytes();
+                    let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };
+                }
+            } else {
+                if let Some(w) = &shared.wake { w(); }
+                shared.completion.signal();
             }
         }
         // Deep queue: if more requests were just submitted and the guest may have posted more,
@@ -848,48 +866,7 @@ fn worker_main(
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
         }
-        if posted {
-            // Publish "used ring advanced" BEFORE kicking, so the guest's ISR read always sees it.
-            shared.used_seq.fetch_add(1, Ordering::SeqCst);
-            // The completion future is only needed when there is no direct irqfd / irqfd: with a
-            // direct irqfd the KVM write below wakes the vCPU itself, and signalling the future
-            // also woke the reactor thread + kick_bsp() (an extra scheduler wake per completion
-            // batch). Skip it on the fast path.
-            // DIRECT KVM_IRQFD WAKE: write the virtio GSI's irqfd from THIS thread, so KVM raises the
-            // interrupt AND kicks the vCPU even if it is parked in KVM_RUN on HLT. This is what makes a
-            // guest mounting its root over virtio-blk work: the run loop may never iterate while the
-            // guest waits, so relying on the run loop to call inject_irq() deadlocks. The run loop's
-            // take_worker_irq()/inject_irq() path remains as the level/latch bookkeeping for the
-            // running-vCPU case; the irqfd write here is the guaranteed wake. (irq_fd < 0 = no irqfd,
-            // e.g. qcow2/no-uring path, where the synchronous process_sync path is used instead.)
-            // EVENT-DRIVEN COMPLETION: the GSI irqfd write is the ONLY wakeup we issue. KVM raises
-            // the interrupt and kicks the vCPU out of KVM_RUN itself (kvm_set_irq takes the vcpu
-            // lock and makes KVM_REQ_EVENT), and the run loop reaps the completion on its next
-            // pass. MEASURED: the previous per-completion `kick_bsp()` SIGUSR1 + `notify_wake()`
-            // were a workaround for the in-kernel-irqchip early-tick/PIC bug (now fixed) and made
-            // every completion pay a signal delivery plus a reactor round-trip; the irqfd alone
-            // boots all 21 OS images. `notify_wake()` is kept ONLY as a fallback for the case
-            // where no irqfd could be registered (irq_fd < 0: qcow2/no-io_uring path), so the run
-            // loop still services the used ring.
-            let direct = shared.direct_irq_fd.load(Ordering::Acquire);
-            let one = 1u64.to_ne_bytes();
-            if direct >= 0 {
-                // SAFETY: direct is a live eventfd owned by the VMM (duped/kept alive); 8 bytes is the
-                // eventfd protocol. The fd is only replaced/closed by the VMM thread while the device
-                // is quiescent (reset), and a stale write on a closed fd is ignored by the guest path.
-                let _r = unsafe { libc::write(direct, one.as_ptr() as *const _, 8) };
-            } else if irq_fd >= 0 {
-                // SAFETY: irq_fd is a valid eventfd owned by the VMM, dup'd into this worker; write of
-                // 8 bytes is the eventfd protocol. Errors are ignored (best-effort wake).
-                let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };
-            } else {
-                if let Some(w) = &shared.wake { w(); }
-            }
-            if direct < 0 && irq_fd < 0 {
-                // No irqfd: the reactor must wake the vCPU to inject the MSI.
-                shared.completion.signal();
-            }
-        }
+
     }
 }
 
