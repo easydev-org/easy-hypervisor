@@ -1,0 +1,16 @@
+# CI: same-runner ehyp vs QEMU benchmark
+
+`.github/workflows/bench-vs-qemu.yml` runs on a GitHub-hosted `ubuntu-26.04` runner (nested
+`/dev/kvm`) and, for each interleaved round, runs **ehyp and QEMU back-to-back on the same host**
+with the same Linux guest disk (q35/OVMF, 2 GiB, 1 vCPU, Skylake-Client-v4 CPU model, all 8 native
+virtio devices: blk, net, rng, gpu, snd, input, serial, balloon). The initrd runs iobench
+(4K/64K rand/seq qd1/8/16), rngbench, netbench, netrx, sndfair and devbench and prints markers.
+
+`bench/ci/bench_native.py` parses 15 metrics and prints the same-runner medians (ehyp vs QEMU +
+ratio); the workflow writes them to the job summary and uploads `summary.txt/json` + serial logs.
+
+Guest disk artifact: `ghcr.io/easydev-org/easy-hypervisor-os:bench-linux-disk` (52 MB zstd; 200 MiB
+raw: ESP with the Linux 7.3.9 bzImage + native-bench initrd + ext4 rootfs).
+
+Run manually: `gh workflow run bench-vs-qemu.yml -R easydev-org/easy-hypervisor --ref feat/evio -f rounds=3`.
+Local run: `python3 bench/ci/bench_native.py --disk disk.raw --ehyp dist/ehyp --rounds 3`.
