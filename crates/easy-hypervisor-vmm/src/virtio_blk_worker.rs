@@ -911,14 +911,11 @@ fn worker_main(
                     if std::time::Instant::now() >= deadline { break; }
                     std::hint::spin_loop();
                 }
-                // A new guest kick during the poll means the ring has more chains to submit:
-                // drain the eventfd (one syscall) and go back to the top of the loop instead of
-                // falling into the blocking poll.
-                let mut kb = [0u8; 8];
-                let kr = unsafe {
-                    libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8)
-                };
-                if kr > 0 { continue; }
+                // QEMU parity: the poll callback never reads the kick eventfd (fd readiness is
+                // the fd monitor's job, not the poll handler's). Do not read notify_fd here: a
+                // kick that arrives during the window leaves notify_fd readable, so the
+                // top-of-loop poll() returns immediately; and when the window caught the CQE
+                // this saved a syscall on every completion.
             }
             // adjust_polling_time with block_ns = the whole iteration time.
             if poll_max_ns > 0 {
