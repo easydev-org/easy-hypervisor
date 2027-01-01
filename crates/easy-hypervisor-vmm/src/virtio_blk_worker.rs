@@ -650,6 +650,19 @@ fn worker_main(
     let mut blk_poll_ns: u64 = 0;
     // QEMU vq->signalled_used: the used index at the last completion notification.
     let mut blk_signalled_used: u16 = 0;
+    // Shared avail-ring state for the ppoll-time check (QEMU virtio_queue_host_notifier_aio_poll:
+    // `vq->vring.desc && !virtio_queue_empty(vq)`): bit 63 = ready && desc != 0, bits 48..63 =
+    // avail ring GPA, bits 0..16 = next_avail. Written whenever the geometry changes or next_avail
+    // advances, read by the idle wait below.
+    static BLK_AVAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let publish_avail = |q: &Ring| {
+        let v = if q.ready && q.desc != 0 && q.avail != 0 {
+            (1u64 << 63) | ((q.avail & 0xFFFF_FFFF_FFFF) << 16) | (q.next_avail as u64)
+        } else {
+            0
+        };
+        BLK_AVAIL.store(v, std::sync::atomic::Ordering::Release);
+    };
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
@@ -728,7 +741,7 @@ fn worker_main(
             ];
             let hold = shared.hold.load(Ordering::SeqCst);
             let iter_start = std::time::Instant::now();
-            let rc = if hold {
+            let mut rc = if hold {
                 unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
             } else if poll_max_ns > 0 && blk_poll_ns > 0 {
                 let ts = libc::timespec {
@@ -739,6 +752,21 @@ fn worker_main(
             } else {
                 unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) }
             };
+            // QEMU parity: the host notifier poll callback checks the avail ring directly, so a
+            // guest kick whose eventfd has not yet woken ppoll is still picked up in this pass.
+            if rc == 0 && !hold && poll_max_ns > 0 && blk_poll_ns > 0 {
+                let v = BLK_AVAIL.load(std::sync::atomic::Ordering::Acquire);
+                if v != 0 {
+                    let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
+                    let next_avail = (v & 0xFFFF) as u16;
+                    let mut b = [0u8; 2];
+                    if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
+                        && u16::from_le_bytes(b) != next_avail
+                    {
+                        rc = 1;
+                    }
+                }
+            }
             if rc > 0 {
                 for pfd in fds.iter() {
                     if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
@@ -779,6 +807,7 @@ fn worker_main(
             }
             if q.ready && q.has_pending(&*mem) {
                 let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
+        publish_avail(&q);
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -845,9 +874,11 @@ fn worker_main(
                 last_geom = new_geom;
             }
             if !g.ready {
+                publish_avail(&q);
                 continue;
             }
         }
+        publish_avail(&q);
 
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         // Deliver the completion interrupt right after reaping, BEFORE the next
