@@ -101,6 +101,28 @@ pub struct VirtioPciNet {
 const LEGACY_IO_BAR_SIZE: u64 = 0x100;
 
 impl VirtioPciNet {
+    /// Signal TX completion for queue `q` (direct irqfd when offloaded, else software MSI),
+    /// honoring EVENT_IDX `used_event` and the TX_IRQ_EVERY batch cap, with an immediate flush
+    /// when the TX ring is drained. Called from `handle_notify` so both the worker thread
+    /// (ioeventfd) and the vCPU thread (synchronous notify) take the same path.
+    fn signal_tx_done<M: GuestMem>(&mut self, q: usize, before: u16, mem: &M) {
+        #[cfg(unix)]
+        {
+            if self.core.event_idx_allows(q, before, mem) {
+                self.pending_tx_irq |= 1u64 << q;
+                self.tx_batches = self.tx_batches.wrapping_add(1);
+                let drained = self.core.queues.get(q).map(|qq| !qq.has_pending(mem)).unwrap_or(true);
+                if self.tx_batches >= TX_IRQ_EVERY || drained {
+                    self.flush_tx_irq();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (q, before, mem);
+        }
+    }
+
     /// Write the irqfd (or queue the software MSI) for every queue whose TX completion was
     /// deferred by the batch coalescer.
     fn flush_tx_irq(&mut self) {
@@ -286,7 +308,10 @@ impl VirtioPciNet {
     }
     if self.msix.enable {
         if tx_used {
-            self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
+            // Write the direct irqfd (or queue a software MSI) right here: this runs on the
+            // vCPU thread when the notify is handled synchronously, and on the worker thread
+            // when it arrives via ioeventfd. raise_queue_msix would skip an offloaded queue.
+            self.signal_tx_done(tx_q, prev_tx.unwrap_or(0), mem);
         }
         // Any active RX queue may have advanced (round-robin RX pump across pairs).
         let _ = rx_used;
@@ -903,6 +928,9 @@ impl PciDeviceInfo for VirtioPciNet {
             if self.legacy_mode {
                 return Vec::new();
             }
+            if std::env::var_os("EHYP_NET_VCPU_NOTIFY").is_some() {
+                return Vec::new();
+            }
             let bar = self.modern_bar_index();
             self.kick_fds
                 .iter()
@@ -916,42 +944,10 @@ impl PciDeviceInfo for VirtioPciNet {
     }
     fn service_kick(&mut self, qidx: u32, mem: &crate::virtio_iommu::DmaView<'_>) {
         // Called from the dedicated net worker thread for a TX/control queue kick that KVM
-        // delivered through an ioeventfd (no vCPU exit).
-        let q = qidx as usize;
-        let before = self.core.queues.get(q).map(|qq| qq.indices().1);
-        self.handle_notify(q, mem);
-        let after = self.core.queues.get(q).map(|qq| qq.indices().1);
-        // If this queue's completion interrupt is offloaded to a direct irqfd, signal it from the
-        // worker so KVM injects the MSI-X vector without waiting for the run loop — but only when
-        // the queue's used ring actually advanced (virtio 1.2 4.1.5.1: an interrupt must only be
-        // raised for a queue whose used ring was updated; otherwise a TX with no available
-        // descriptors would inject a spurious MSI).
-        #[cfg(unix)]
-        {
-            let advanced = before != after;
-            // Honor the driver's used_event (EVENT_IDX) for the direct irqfd too: Linux sets
-            // used_event = last_used + 3/4 free in enable_cb_delayed, so completion interrupts
-            // are batched (QEMU: ~111 per 1000 frames; before this the worker wrote the irqfd on
-            // every advanced kick -> ~200-270 per 1000 frames). Safe now that process_tx loops
-            // until the ring is drained (the earlier TX timeout was the 8-round drain cap).
-            //
-            // TX interrupts are further capped at one per TX_IRQ_EVERY advanced batches: even
-            // with used_event the driver re-arms it after every NAPI run, and in the netbench
-            // loop (one frame per send) the worker still saw ~200-270 kicks per 1000 frames;
-            // every irqfd write costs a KVM interrupt + guest ISR + re-kick. Batching 4 advanced
-            // batches per interrupt halves the TX IRQ count toward QEMU's ~111/1000 while the
-            // 4th batch's irqfd always fires so the guest never stalls.
-            if advanced && self.core.event_idx_allows(q, before.unwrap_or(0), mem) {
-                self.pending_tx_irq |= 1u64 << q;
-                self.tx_batches = self.tx_batches.wrapping_add(1);
-                // Always flush when the TX ring is drained (guest waiting for the last
-                // completions) or every TX_IRQ_EVERY batches.
-                let drained = self.core.queues.get(q).map(|qq| !qq.has_pending(mem)).unwrap_or(true);
-                if self.tx_batches >= TX_IRQ_EVERY || drained {
-                    self.flush_tx_irq();
-                }
-            }
-        }
+        // delivered through an ioeventfd (no vCPU exit). handle_notify now signals the TX
+        // completion (direct irqfd / software MSI) itself, so both the worker path and the
+        // synchronous vCPU-notify path share one implementation.
+        self.handle_notify(qidx as usize, mem);
     }
     fn supports_direct_irq(&self) -> bool {
         true
