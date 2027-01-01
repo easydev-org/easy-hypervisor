@@ -714,15 +714,31 @@ fn worker_main(
                 }
             }
         } else {
+            // QEMU iothread adaptive polling also covers the idle gap after a completion: in
+            // poll mode the host notifier's poll callback checks the avail ring directly, so a
+            // qd1 guest that posts its next request within poll_ns is picked up without a
+            // blocking wait + futex wake. Use ppoll with the nanosecond poll window (poll(2)
+            // only has millisecond resolution); when poll_ns is 0 this is the plain blocking wait.
+            let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(32_768);
             let mut fds = [
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             ];
-            // When a snapshot/migration quiesce is pending, poll with a short timeout so we reach
-            // the hold branch instead of blocking until the next guest kick.
-            let timeout = if shared.hold.load(Ordering::SeqCst) { 5 } else { -1 };
-            // SAFETY: valid 2-element array; poll writes at most 2 revents and blocks.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            let hold = shared.hold.load(Ordering::SeqCst);
+            let iter_start = std::time::Instant::now();
+            let rc = if hold {
+                unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
+            } else if poll_max_ns > 0 && blk_poll_ns > 0 {
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: blk_poll_ns as libc::c_long,
+                };
+                unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &ts, std::ptr::null()) }
+            } else {
+                unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) }
+            };
             if rc > 0 {
                 for pfd in fds.iter() {
                     if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
@@ -732,6 +748,18 @@ fn worker_main(
                             libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
                         }
                     }
+                }
+            }
+            // adjust_polling_time: grow on a prompt kick (the guest keeps the queue busy),
+            // reset when the wait outlived poll_max_ns (queue idle).
+            if poll_max_ns > 0 && !hold && blk_poll_ns > 0 {
+                let block_ns = iter_start.elapsed().as_nanos() as u64;
+                if block_ns <= blk_poll_ns {
+                    // sweet spot
+                } else if block_ns > poll_max_ns {
+                    blk_poll_ns = 0;
+                } else if blk_poll_ns < poll_max_ns {
+                    blk_poll_ns = (blk_poll_ns * 2).min(poll_max_ns);
                 }
             }
         }
