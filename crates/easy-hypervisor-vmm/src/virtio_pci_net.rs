@@ -96,6 +96,8 @@ pub struct VirtioPciNet {
     /// Per-queue last signalled used index (QEMU vq->signalled_used): EVENT_IDX checks compare
     /// against the previously signalled used index, not the pre-batch one.
     tx_signalled_used: Vec<u16>,
+    /// Per-queue last signalled used index for RX queues (QEMU vq->signalled_used).
+    rx_signalled_used: Vec<u16>,
     /// Per-queue direct completion eventfd (TX queues): the net worker writes it on completion and
     /// KVM injects the guest's MSI-X vector directly (no vCPU exit, no drain_pci_msi ioctl).
     #[cfg(unix)]
@@ -233,6 +235,7 @@ impl VirtioPciNet {
             tx_batches: 0,
             tx_irq_deadline: None,
             tx_signalled_used: vec![0u16; pairs as usize * 2 + 1],
+            rx_signalled_used: vec![0u16; pairs as usize * 2 + 1],
             #[cfg(unix)]
             direct_irq_fds: (0..(pairs as usize * 2 + 1)).map(|_| None).collect(),
         }
@@ -534,11 +537,28 @@ impl VirtioPciNet {
     /// With multiple queue pairs the round-robin RX pump may deliver a TX-induced reply (DHCP/ARP/
     /// TCP forwarder) on any active pair, not necessarily the notified TX queue's partner.
     fn raise_advanced_rx_msix<M: GuestMem>(&mut self, prev: &[u16], mem: &M) -> bool {
+        // QEMU parity (virtio_split_should_notify): compare the queue's used index against the
+        // last signalled used index (vq->signalled_used) with vring_need_event(used_event, new,
+        // old), not against the pre-batch snapshot.
         let mut any = false;
         for (p, &before) in prev.iter().enumerate() {
             let q = p * 2;
-            if self.core.queues[q].indices().1 != before {
-                self.raise_queue_msix_ev(q, before, mem);
+            let cur = self.core.queues[q].indices().1;
+            if cur != before {
+                let need = if self.core.event_idx_enabled() {
+                    let old = self.rx_signalled_used.get(q).copied().unwrap_or(0);
+                    let n = self.core.queues[q]
+                        .should_notify_event_idx(mem, old, cur);
+                    if q < self.rx_signalled_used.len() {
+                        self.rx_signalled_used[q] = cur;
+                    }
+                    n
+                } else {
+                    true
+                };
+                if need {
+                    self.raise_queue_msix(q);
+                }
                 any = true;
             }
         }
