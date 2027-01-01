@@ -601,6 +601,16 @@ impl Aarch64 {
                     eprintln!("[abort] n={} el={} pc={:#x} ec={:#x} iss={:#x} far={:#x} x30={:#x} x0={:#x} x1={:#x}",
                         exc_n, self.el, self.pc, ec, iss, far.unwrap_or(0), self.x[30], self.x[0], self.x[1]);
                 }
+                // Diagnostic: EHYP_ARM_EL0_TRACE=1 logs EL0 data aborts (first 512) with the faulting
+                // instruction word so user-mode crashes can be analysed.
+                if crate::envcfg::flag("EHYP_ARM_EL0_TRACE") && self.el == 0 && ec == EC_DABORT_LOWER {
+                    static N0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let k = N0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k < 512 {
+                        eprintln!("[el0-abort] n={} pc={:#x} insn={:08x} ec={:#x} iss={:#x} far={:#x} x30={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x}",
+                            k, self.pc, self.last_insn, ec, iss, far.unwrap_or(0), self.x[30], self.sp, self.x[0], self.x[1], self.x[2], self.x[3], self.x[8]);
+                    }
+                }
                 // Always keep the last few sync exceptions in a ring so a later bugcheck dump can
                 // show what preceded it (no env flag needed; cheap).
                 ABORT_RING.with(|r| {
