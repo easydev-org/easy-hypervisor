@@ -1382,6 +1382,11 @@ impl MicroVm {
                         // Set when the busy-poll below already consumed a kick from the eventfd;
                         // the next iteration must service it without polling again.
                         let mut kick_ready = false;
+                        const POLL_MAX_NS: u64 = 32_768;
+                        let poll_max_ns = crate::envcfg::get("EHYP_NET_POLL_MAX_NS")
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(POLL_MAX_NS);
+                        let mut poll_ns: u64 = 0;
                         loop {
                             // Wait for the kick eventfd, then drain every accumulated kick with a
                             // non-blocking read loop before servicing ONCE. The eventfd counter
@@ -1393,42 +1398,87 @@ impl MicroVm {
                                 kick_ready = false;
                                 n = 1; // already drained the eventfd in the busy-poll
                             } else {
-                                // With TX-irq coalescing enabled the worker also polls with a
-                                // short timeout so a deferred completion interrupt fires for an
-                                // idle guest (the queue drained and no further kick arrives).
-                                let coalesce_us = crate::envcfg::get("EHYP_NET_COALESCE_US")
-                                    .and_then(|v| v.parse::<u64>().ok())
-                                    .unwrap_or(0);
-                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                                let poll_ms: i32 = if coalesce_us > 0 {
-                                    ((coalesce_us + 999) / 1000).max(1) as i32
-                                } else {
-                                    -1
-                                };
-                                let pr = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-                                if pr < 0 {
-                                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                    break;
-                                }
-                                if pr == 0 {
-                                    if coalesce_us > 0 {
-                                        let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Some(br) = d.pci.as_mut() {
-                                            for slot in br.slots.iter_mut() {
-                                                let id = slot.dev_obj.device_id();
-                                                if id != 0x1041 && id != 0x1000 { continue; }
-                                                slot.dev_obj.flush_due_tx_irq();
+                                // QEMU iothread adaptive polling (util/aio-posix.c
+                                // adjust_polling_time; iothread.c IOTHREAD_POLL_MAX_NS_DEFAULT
+                                // = 32768): poll for up to poll_ns (start 4us, double on
+                                // progress, cap poll_max_ns, reset to 0 when a blocking wait
+                                // exceeded poll_max_ns). QEMU iothreads run this by default,
+                                // which is why qemu's net TX reaches ~1.5M pps on an idle
+                                // runner while ehyp's worker slept in poll(-1) between frames.
+                                if poll_max_ns > 0 && poll_ns > 0 {
+                                    let deadline = std::time::Instant::now()
+                                        + std::time::Duration::from_nanos(poll_ns);
+                                    loop {
+                                        let r = unsafe {
+                                            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8)
+                                        };
+                                        if r > 0 { kick_ready = true; break; }
+                                        if r < 0 {
+                                            let e = std::io::Error::last_os_error();
+                                            if e.kind() != std::io::ErrorKind::WouldBlock
+                                                && e.kind() != std::io::ErrorKind::Interrupted
+                                            {
                                                 break;
                                             }
                                         }
-                                        d.drain_pci_msi(&ctx);
+                                        if std::time::Instant::now() >= deadline { break; }
+                                        std::hint::spin_loop();
                                     }
-                                    continue;
+                                    if kick_ready {
+                                        poll_ns = (poll_ns * 2).min(poll_max_ns);
+                                    } else {
+                                        poll_ns = 0;
+                                    }
                                 }
-                                n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
-                                if n < 0 {
-                                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                    break;
+                                if kick_ready {
+                                    kick_ready = false;
+                                    n = 1;
+                                } else {
+                                    // With TX-irq coalescing enabled the worker also polls with a
+                                    // short timeout so a deferred completion interrupt fires for
+                                    // an idle guest (the queue drained and no further kick).
+                                    let coalesce_us = crate::envcfg::get("EHYP_NET_COALESCE_US")
+                                        .and_then(|v| v.parse::<u64>().ok())
+                                        .unwrap_or(0);
+                                    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                                    let poll_ms: i32 = if coalesce_us > 0 {
+                                        ((coalesce_us + 999) / 1000).max(1) as i32
+                                    } else {
+                                        -1
+                                    };
+                                    let t_blk0 = std::time::Instant::now();
+                                    let pr = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+                                    let block_ns = t_blk0.elapsed().as_nanos() as u64;
+                                    if pr < 0 {
+                                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                                        break;
+                                    }
+                                    if pr == 0 {
+                                        if coalesce_us > 0 {
+                                            let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                                            if let Some(br) = d.pci.as_mut() {
+                                                for slot in br.slots.iter_mut() {
+                                                    let id = slot.dev_obj.device_id();
+                                                    if id != 0x1041 && id != 0x1000 { continue; }
+                                                    slot.dev_obj.flush_due_tx_irq();
+                                                    break;
+                                                }
+                                            }
+                                            d.drain_pci_msi(&ctx);
+                                        }
+                                        continue;
+                                    }
+                                    n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                                    if n < 0 {
+                                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                                        break;
+                                    }
+                                    // Kick arrived after a blocking wait: QEMU restarts polling
+                                    // at 4us if the wait was shorter than poll_max_ns; a longer
+                                    // block means the queue is idle -> poll_ns stays 0.
+                                    if poll_max_ns > 0 && block_ns < poll_max_ns {
+                                        poll_ns = 4_000;
+                                    }
                                 }
                             }
                             let t_wake = std::time::Instant::now();
