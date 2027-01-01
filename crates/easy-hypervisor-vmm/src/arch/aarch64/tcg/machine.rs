@@ -569,6 +569,60 @@ impl TcgVcpu {
             let q = NQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n > 0 && q % n == 0 {
                 eprintln!("[arm-pc] q={} pc={:#x} sp={:#x} el={} daif={:#x} x0={:#x} x1={:#x} x30={:#x} mtime={}", q, self.cpu.pc(), self.cpu.sp(), self.cpu.el, self.cpu.daif, self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(30), self.bus.clint.mtime);
+                // Diagnostic: EHYP_ARM_DUMP_BUGCHECK=1 — on kernel PCs, locate the kernel base (64 KiB
+                // aligned, first word 'MZ' = 0x5a4d) by scanning downwards, then dump KiBugCheckData
+                // (RVA 0xdba960) when it changes. Works for bugchecks that never hit the BRK hook.
+                if crate::envcfg::flag("EHYP_ARM_DUMP_BUGCHECK") {
+                    let pc = self.cpu.pc();
+                    if pc >= 0xffff_0000_0000_0000 {
+                        let mut kb = pc & !0xffff;
+                        let mut found = 0u64;
+                        for _ in 0..640 {
+                            if self.cpu.debug_read_va(&mut self.bus, kb).map(|w| w & 0xffff == 0x5a4d).unwrap_or(false) {
+                                // Validate PE signature: e_lfanew at +0x3c, 'PE\0\0' at kb+e_lfanew.
+                                let lfanew = self.cpu.debug_read_va(&mut self.bus, kb + 0x3c).unwrap_or(0) as u64;
+                                let pe = self.cpu.debug_read_va(&mut self.bus, kb + lfanew).unwrap_or(0);
+                                // validate it is ntoskrnl: KeBugCheckEx at RVA 0x25c740 starts with pacibsp
+                                let kbex = self.cpu.debug_read_va(&mut self.bus, kb + 0x25c740).unwrap_or(0);
+                                if pe == 0x0000_4550 && kbex == 0xd503_237f { found = kb; break; }
+                            }
+                            if kb < 0x10000 { break; }
+                            kb -= 0x10000;
+                        }
+                        if found != 0 {
+                            let mut vals = Vec::new();
+                            for i in 0..10u64 {
+                                match self.cpu.debug_read_va(&mut self.bus, found + 0xdba960 + i * 4) {
+                                    Some(v) => vals.push(v),
+                                    None => break,
+                                }
+                            }
+                            static LAST: std::sync::Mutex<Option<(u64, Vec<u32>)>> = std::sync::Mutex::new(None);
+                            let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.as_ref().map(|x| &x.1) != Some(&vals) {
+                                eprintln!("[bugcheck-data] kbase={:#x} KiBugCheckData={:08x?}", found, vals);
+                                // For ACPI_BIOS_ERROR (0xA5) dump the buffer pointed to by arg2 (and
+                                // arg4 when it looks like a pointer) to see the failing descriptor.
+                                if vals.len() >= 10 && vals[0] == 0xa5 {
+                                    for (name, lo, hi) in [("arg2", vals[4], vals[5]), ("arg4", vals[8], vals[9])] {
+                                        let va = (lo as u64) | ((hi as u64) << 32);
+                                        if va >= 0xffff_0000_0000_0000 {
+                                            let mut b = Vec::new();
+                                            for i in 0..24u64 {
+                                                match self.cpu.debug_read_va(&mut self.bus, va + i * 4) {
+                                                    Some(v) => b.push(v),
+                                                    None => break,
+                                                }
+                                            }
+                                            eprintln!("[bugcheck-data] 0xa5 {} va={:#x} bytes={:08x?}", name, va, b);
+                                        }
+                                    }
+                                }
+                                *g = Some((found, vals));
+                            }
+                        }
+                    }
+                }
                 if crate::envcfg::flag("EHYP_ARM_PC_DUMP") {
                     let pc = self.cpu.pc();
                     let mut words = Vec::new();

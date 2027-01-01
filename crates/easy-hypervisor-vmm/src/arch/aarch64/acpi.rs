@@ -347,12 +347,16 @@ fn build_dsdt(mmio: &[MmioDev]) -> Vec<u8> {
         b
     }
     fn resource_mem32(base: u32, len: u32) -> Vec<u8> {
-        // Memory32Fixed descriptor: 0x86 len(2)=9 min(4) max(4) + EndTag 0x79 0x00
+        // Memory32Fixed descriptor (ACPI 6.x): tag 0x86, length 9, Info(1: bit0=1 => read/write),
+        // 32-bit Address, 32-bit AddressLength, then EndTag 0x79 0x00.  (Earlier this emitted
+        // base/max instead of info/addr/length, so the declared length 9 did not match the 8
+        // payload bytes and the resource parser ran past the descriptor.)
         let mut r = Vec::new();
         r.push(0x86);
         r.extend_from_slice(&9u16.to_le_bytes());
+        r.push(0x01); // info: read/write
         r.extend_from_slice(&base.to_le_bytes());
-        r.extend_from_slice(&(base + len - 1).to_le_bytes());
+        r.extend_from_slice(&len.to_le_bytes());
         r.push(0x79);
         r.push(0x00);
         r
@@ -409,9 +413,12 @@ fn build_dsdt(mmio: &[MmioDev]) -> Vec<u8> {
         d.extend(name(b"_UID", vec![0x00]));
         // _CRS: Memory32Fixed(0x0900_0000, 0x1000) + Interrupt(33)
         let mut res = resource_mem32(VIRT_UART0 as u32, 0x1000);
+        // ExtendedInterrupt: tag 0x89, length 6, flags(0x09 = level, active high, exclusive),
+        // count = 1, one 32-bit GSI.
         res.push(0x89);
-        res.push(6);
+        res.extend_from_slice(&6u16.to_le_bytes());
         res.push(0x09);
+        res.push(1);
         res.extend_from_slice(&33u32.to_le_bytes());
         res.extend_from_slice(&[0x79, 0x00]);
         let mut buf = vec![0x11];
@@ -429,8 +436,9 @@ fn build_dsdt(mmio: &[MmioDev]) -> Vec<u8> {
         d.extend(name(b"_UID", dword(m.uid as u32)));
         let mut res = resource_mem32(m.addr as u32, 0x200);
         res.push(0x89);
-        res.push(6);
+        res.extend_from_slice(&6u16.to_le_bytes());
         res.push(0x09);
+        res.push(1);
         res.extend_from_slice(&m.gsi.to_le_bytes());
         res.extend_from_slice(&[0x79, 0x00]);
         let mut buf = vec![0x11];
@@ -575,8 +583,9 @@ fn aml_pci_host_bridge() -> Vec<u8> {
     fn link_device(nm: [u8; 4], uid: u32, gsi: u32) -> Vec<u8> {
         let mut res = Vec::new();
         res.push(0x89);
-        res.push(6);
+        res.extend_from_slice(&6u16.to_le_bytes());
         res.push(0x09); // bridging, level, active high, exclusive
+        res.push(1); // interrupt count
         res.extend_from_slice(&gsi.to_le_bytes());
         res.extend_from_slice(&[0x79, 0x00]);
         let buf = buffer(&res);
@@ -675,7 +684,13 @@ fn aml_pci_host_bridge() -> Vec<u8> {
         res.extend_from_slice(&(VIRT_PCIE_MMIO32_LAST as u32).to_le_bytes());
         res.extend_from_slice(&0u32.to_le_bytes());
         res.extend_from_slice(&((VIRT_PCIE_MMIO32_LAST - VIRT_PCIE_MMIO32_BASE + 1) as u32).to_le_bytes());
-        // QWordMemory (0x8a, len 43): 64-bit MMIO window
+        // QWordMemory (0x8a, len 43): 64-bit MMIO window.
+        // NOTE: the 64-bit "Length" field must stay <= MAXULONG (0xffff_ffff).  Windows' ACPI
+        // resource parser bugchecks 0xA5 arg1=0x14 ("length exceeds MAXULONG") if a QWord
+        // resource's length field is bigger, e.g. the 0x80_0000_0000 (512 GiB) window that the
+        // DT advertises.  A 64-bit MMIO length above 4 GiB is not representable in the
+        // CM_RESOURCE_LIST the ACPI driver builds, so expose a 2 GiB window for ACPI instead.
+        let mmio64_size = VIRT_PCIE_MMIO64_SIZE.min(0x8000_0000);
         res.push(0x8a);
         res.extend_from_slice(&43u16.to_le_bytes());
         res.push(0x00);
@@ -683,9 +698,9 @@ fn aml_pci_host_bridge() -> Vec<u8> {
         res.push(0x01);
         res.extend_from_slice(&0u64.to_le_bytes());
         res.extend_from_slice(&VIRT_PCIE_MMIO64_BASE.to_le_bytes());
-        res.extend_from_slice(&(VIRT_PCIE_MMIO64_BASE + VIRT_PCIE_MMIO64_SIZE - 1).to_le_bytes());
+        res.extend_from_slice(&(VIRT_PCIE_MMIO64_BASE + mmio64_size - 1).to_le_bytes());
         res.extend_from_slice(&0u64.to_le_bytes());
-        res.extend_from_slice(&VIRT_PCIE_MMIO64_SIZE.to_le_bytes());
+        res.extend_from_slice(&mmio64_size.to_le_bytes());
         // WordIO (0x88, type 2) 0x0000..0xffff, translation 0
         res.push(0x88);
         res.extend_from_slice(&0x0du16.to_le_bytes());
