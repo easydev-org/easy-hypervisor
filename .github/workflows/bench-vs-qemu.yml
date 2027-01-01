@@ -23,6 +23,10 @@ on:
         description: "enable EHYP_RIP_SAMPLE diagnostics during ehyp runs (prints guest RIP on EINTR)"
         required: false
         default: "0"
+      ehyp_env:
+        description: "extra KEY=VALUE env for ehyp runs (comma-separated, e.g. EHYP_NET_TIMING=1)"
+        required: false
+        default: ""
   push:
     paths:
       - ".github/workflows/bench-vs-qemu.yml"
@@ -110,6 +114,10 @@ jobs:
           DIAG_ARGS=""
           if [ "${{ github.event.inputs.diag || '0' }}" = "1" ]; then
             DIAG_ARGS="--ehyp-env EHYP_RIP_SAMPLE=1"
+          fi
+          if [ -n "${{ github.event.inputs.ehyp_env }}" ]; then
+            IFS=',' read -ra ENVS <<< "${{ github.event.inputs.ehyp_env }}"
+            for kv in "${ENVS[@]}"; do DIAG_ARGS="$DIAG_ARGS --ehyp-env $kv"; done
           fi
           python3 -u bench/ci/bench_native.py \
             --disk "$RUNNER_TEMP/bench/disk.raw" \

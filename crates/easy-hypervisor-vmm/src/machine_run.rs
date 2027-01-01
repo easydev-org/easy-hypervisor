@@ -1348,6 +1348,9 @@ impl MicroVm {
                         // io_uring/vhost workers.
                         let mut buf = [0u8; 8];
                         let fd = dup;
+                        let timing = crate::envcfg::flag("EHYP_NET_TIMING");
+                        let mut tt = [0u64; 5]; // kicks, wait_ns, lock_ns, svc_ns, drain_ns
+                        let mut t_last = std::time::Instant::now();
                         loop {
                             // Wait for the kick eventfd, then drain every accumulated kick with a
                             // non-blocking read loop before servicing ONCE. The eventfd counter
@@ -1361,6 +1364,10 @@ impl MicroVm {
                                 break;
                             }
                             if pr == 0 { continue; }
+                            let t_wake = std::time::Instant::now();
+                            if timing {
+                                tt[1] += t_wake.duration_since(t_last).as_nanos() as u64;
+                            }
                             let mut n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
                             if n < 0 {
                                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
@@ -1369,7 +1376,9 @@ impl MicroVm {
                             while n > 0 {
                                 n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
                             }
+                            let t_lock0 = std::time::Instant::now();
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                            let t_lock1 = std::time::Instant::now();
                             let mem = ctx.memory.clone();
                             if let Some(br) = d.pci.as_mut() {
                                 for slot in br.slots.iter_mut() {
@@ -1382,7 +1391,21 @@ impl MicroVm {
                                     break;
                                 }
                             }
+                            let t_svc = std::time::Instant::now();
                             d.drain_pci_msi(&ctx);
+                            let t_drain = std::time::Instant::now();
+                            if timing {
+                                tt[0] += 1;
+                                tt[2] += t_lock1.duration_since(t_lock0).as_nanos() as u64;
+                                tt[3] += t_svc.duration_since(t_lock1).as_nanos() as u64;
+                                tt[4] += t_drain.duration_since(t_svc).as_nanos() as u64;
+                                t_last = t_drain;
+                                if tt[0] >= 200 {
+                                    eprintln!("NET_TIMING kicks={} wait_ns={} lock_ns={} svc_ns={} drain_ns={}",
+                                        tt[0], tt[1] / tt[0], tt[2] / tt[0], tt[3] / tt[0], tt[4] / tt[0]);
+                                    tt = [0; 5];
+                                }
+                            }
                             drop(d);
                             // The completion irqfd was already written by service_kick (with
                             // EVENT_IDX the driver batches kicks, so no idle coalescing window is
