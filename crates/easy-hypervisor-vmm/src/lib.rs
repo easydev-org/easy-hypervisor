@@ -953,6 +953,22 @@ pub(crate) fn pm_timer_ticks_clock(vm: &Arc<dyn crate::hv::Vm>) -> u32 {
     // While the guest clock is non-positive, fall back to the monotonic host-clock base (the
     // same source the PM1 overflow status uses), and never go backwards at the hand-over.
     let clk = vm.guest_clock_ns();
+    if crate::envcfg::flag("EHYP_PM_DIAG") {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        static LAST_T: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u32, u32)>> = std::sync::OnceLock::new();
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let m = LAST_T.get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0, 0)));
+        if let Ok(mut g) = m.lock() {
+            if g.0.elapsed().as_millis() >= 1000 {
+                let prev_ticks = g.1;
+                let now_ticks = pm_timer_ticks();
+                eprintln!("PM_DIAG reads={} clk={:?} host_ticks={} delta={} last={}",
+                    n, clk, now_ticks, now_ticks.wrapping_sub(prev_ticks), g.2);
+                *g = (std::time::Instant::now(), now_ticks, g.2);
+            }
+        }
+    }
     if crate::envcfg::flag("EHYP_CLOCK_DIAG") {
         use std::sync::{Mutex, OnceLock};
         static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
