@@ -677,9 +677,21 @@ fn worker_main(
             let pending_avail = q.has_pending(&*mem);
             if cq_len == 0 && !pending_avail && ring.submission().len() == 0 {
                 if cq_fd >= 0 {
+                    // Drain cq_fd BEFORE the final CQ check. The eventfd is a counter: a CQE that
+                    // lands between the cq.sync() above and this read is consumed by the read and
+                    // would never re-arm the eventfd -> the worker would block in poll(-1) with
+                    // an unread CQE (MEASURED: CI hang after rand_r64k_qd16 with the CQE landing
+                    // in that window). Re-check the CQ after draining; if a CQE arrived in the
+                    // window, skip the blocking poll and go reap it.
                     let mut b = [0u8; 8];
                     unsafe { libc::read(cq_fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
                 }
+                let cq_len2 = {
+                    let mut cq = ring.completion();
+                    cq.sync();
+                    cq.len()
+                };
+                if cq_len2 == 0 {
                 let mut fds = [
                     libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
@@ -694,6 +706,7 @@ fn worker_main(
                             unsafe { libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8); }
                         }
                     }
+                }
                 }
             }
         } else {
