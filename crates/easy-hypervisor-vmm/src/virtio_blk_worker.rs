@@ -841,11 +841,6 @@ fn worker_main(
         }
 
         let prev_used = q.indices().1;
-        // In-flight depth BEFORE this pass: the qd1 notify spin below only applies to shallow
-        // queues (<=1 request was in flight). With qd8/qd16 a pass can momentarily empty the
-        // in-flight list while the ring is still being refilled; spinning there burned CPU and
-        // starved the vCPU (CI: 4K qd8 1.03x -> 0.62x, qd16 1.03x -> 0.56x).
-        let before_inflight = inflight.len();
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         // Deliver the completion interrupt right after reaping, BEFORE the next
         // submit/reap pass (deep queues keep the avail ring non-empty, so waiting for the
@@ -860,7 +855,7 @@ fn worker_main(
         // non-EVENT_IDX drivers (evio) get one interrupt per batch. This is the SINGLE irq site:
         // the old tail block wrote the direct irqfd a second time when the ring emptied, doubling
         // the interrupt count (measured 19540 vs QEMU 14004 over the 9 iobench runs).
-        posted_once = posted && before_inflight <= 1;
+        posted_once = posted;
         if posted {
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
