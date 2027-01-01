@@ -364,6 +364,33 @@ impl Aarch64 {
         // Diagnostic: EHYP_ARM_TRAP_PC_MOD/MASK/WORD/MAX — breakpoint at a KASLR-independent
         // kernel function entry. Checked at batch boundaries here and (to catch functions
         // entered mid-batch) at every JIT block start in try_jit / every interpreter insn.
+        // Workaround: at MiCopyPage+0xc8 (0x40f6b0: ldr w8,[x26,#0x20] — the src/dst
+        // CacheAttribute compare) make the destination PFN's CacheAttribute (bits 6-7 of
+        // _MMPFN byte 0x22 = bits 22-23 of the dword at PFN+0x20) equal to the source's so
+        // the compare does not branch to MiChangePageAttribute(dst), which is called while
+        // the caller (MiTradeBootImagePage) already holds dst's PFN lock (self-deadlock).
+        if (self.pc & 0xfff) == 0x6b0
+            && self.pc >= 0xffff_0000_0000_0000
+            && !crate::envcfg::flag("EHYP_ARM_NO_COPY_ATTR_FIX")
+            && self.code_word(bus, self.pc) == Some(0xb940_2348)
+        {
+            let src = self.x[26];
+            let dst = self.x[19];
+            if pc_is_kernel(src) && pc_is_kernel(dst) {
+                let sa = self.debug_read_va(bus, src.wrapping_add(0x20));
+                let da = self.debug_read_va(bus, dst.wrapping_add(0x20));
+                if let (Some(sw), Some(dw)) = (sa, da) {
+                    let sattr = (sw >> 22) & 3;
+                    let newd = (dw & !0x00c0_0000) | (sattr << 22);
+                    if newd != dw {
+                        // pub(super) translate / wr are available on Aarch64
+                        if let Ok(pa) = self.translate(bus, dst.wrapping_add(0x20), super::cpu::mmu::Access::Write, false) {
+                            let _ = bus.write(pa, 4, newd as u64);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
             let pcm = self.pc;
             let mask = crate::envcfg::get("EHYP_ARM_TRAP_PC_MASK")
@@ -1417,8 +1444,10 @@ impl Aarch64 {
         // EHYP_ARM_ATOMIC_TRACE_PFN=1: page-lock word trace. Windows' _MMPFN u2 lock word is at
         // PFN+0x18 (qword; ldclr 8-byte) or PFN+0x1f byte (ldsetab 1-byte with 0x80). Log every
         // top-bit transition on such addresses regardless of PC.
+        // MMPFN is 0x30 bytes so the u2 lock qword (entry+0x18) lands at 0x08 or 0x18 mod 0x20;
+        // the byte-form (entry+0x1f) lands at 0x0f or 0x1f mod 0x20. Match both alignments.
         let pfn_word = crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_PFN")
-            && ((n == 8 && (addr & 0x1f) == 0x18) || (n == 1 && (addr & 0x1f) == 0x1f));
+            && ((n == 8 && (addr & 0xf) == 0x8) || (n == 1 && (addr & 0xf) == 0xf));
         let want = crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_ALL")
             || (crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_SET") && top_set)
             || (pfn_word && top_changed)
@@ -1426,7 +1455,7 @@ impl Aarch64 {
         if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE") && want {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k < 120000 {
+            if k < 400000 {
                 eprintln!("[atom] #{} pc={:#x} addr={:#x} n={} insn={:#08x} old={:#x} new={:#x} opc={} rs={} rt={}",
                     k, self.pc, addr, n, i, old, new & mask, opc, rs, rt);
             }
@@ -2147,6 +2176,30 @@ impl Aarch64 {
             return None;
         }
         LAST_PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
+        // Workaround: at MiCopyPage+0xc8 (0x40f6b0: ldr w8,[x26,#0x20] — the src/dst
+        // CacheAttribute compare) make the destination PFN's CacheAttribute equal to the
+        // source's so the compare does not branch to MiChangePageAttribute(dst), which is
+        // called while the caller (MiTradeBootImagePage) already holds dst's PFN lock
+        // (self-deadlock). Done at JIT block starts (and batch boundaries in pre()).
+        if self.pc & 0xfff == 0x6b0
+            && self.pc >= 0xffff_0000_0000_0000
+            && !crate::envcfg::flag("EHYP_ARM_NO_COPY_ATTR_FIX")
+            && self.code_word(bus, self.pc) == Some(0xb940_2348)
+        {
+            let src = self.x[26];
+            let dst = self.x[19];
+            if pc_is_kernel(src) && pc_is_kernel(dst) {
+                if let (Some(sw), Some(dw)) = (self.debug_read_va(bus, src.wrapping_add(0x20)), self.debug_read_va(bus, dst.wrapping_add(0x20))) {
+                    let sattr = (sw >> 22) & 3;
+                    let newd = (dw & !0x00c0_0000) | (sattr << 22);
+                    if newd != dw {
+                        if let Ok(pa) = self.translate(bus, dst.wrapping_add(0x20), super::cpu::mmu::Access::Write, false) {
+                            let _ = bus.write(pa, 4, newd as u64);
+                        }
+                    }
+                }
+            }
+        }
         // Diagnostic: EHYP_ARM_TRAP_PC_MOD/MASK/WORD/MAX — breakpoint at a KASLR-independent
         // kernel function entry (checked at every JIT block start, i.e. every taken branch).
         if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
@@ -2166,8 +2219,8 @@ impl Aarch64 {
                     let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(8);
                     let _ = &bus;
-                    eprintln!("[trap-jit] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} sp={:#x} x30={:#x} daif={:#x} esr={:#x} far={:#x} elr={:#x} spsr={:#x}",
-                        n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.sp, self.x[30], self.daif,
+                    eprintln!("[trap-jit] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} sp={:#x} x30={:#x} daif={:#x} esr={:#x} far={:#x} elr={:#x} spsr={:#x}",
+                        n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.x[20], self.x[21], self.x[22], self.x[23], self.x[24], self.x[25], self.x[26], self.x[27], self.sp, self.x[30], self.daif,
                         self.sysreg(sr(3, 0, 5, 2, 0)), self.sysreg(sr(3, 0, 6, 0, 0)), self.sysreg(sr(3, 0, 4, 0, 1)), self.sysreg(sr(3, 0, 4, 0, 0)));
                     // walk the x29 frame-pointer chain (fp -> saved fp, lr)
                     {
@@ -2187,7 +2240,7 @@ impl Aarch64 {
                         }
                     }
                     // dump memory around x19 (0x30 bytes) and x20 for diagnostics
-                    for &r in &[19usize, 20, 21] {
+                    for &r in &[19usize, 20, 21, 26, 27] {
                         let base = self.x[r];
                         if pc_is_kernel(base) {
                             let mut w = Vec::new();
@@ -2200,7 +2253,7 @@ impl Aarch64 {
                             eprintln!("[trap-mem] x{}= {:#x}: {:08x?}", r, base, w);
                         }
                     }
-                    if n + 1 >= max { std::process::exit(0); }
+                    if n + 1 >= max && !crate::envcfg::flag("EHYP_ARM_TRAP_NO_EXIT") { std::process::exit(0); }
                 }
             }
         }
