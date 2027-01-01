@@ -1406,19 +1406,25 @@ impl MicroVm {
                                 // which is why qemu's net TX reaches ~1.5M pps on an idle
                                 // runner while ehyp's worker slept in poll(-1) between frames.
                                 if poll_max_ns > 0 && poll_ns > 0 {
+                                    // QEMU parity (virtio_queue_host_notifier_aio_poll):
+                                    // while polling, check the guest TX avail ring directly
+                                    // (`vq->vring.desc && !virtio_queue_empty(vq)`) instead of
+                                    // reading the kick eventfd. The device publishes the TX
+                                    // ring GPA and its next_avail in NET_TX_POLL; a guest avail
+                                    // index different from next_avail means there is work.
                                     let deadline = std::time::Instant::now()
                                         + std::time::Duration::from_nanos(poll_ns);
+                                    let mem = ctx.memory.clone();
                                     loop {
-                                        let r = unsafe {
-                                            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8)
-                                        };
-                                        if r > 0 { kick_ready = true; break; }
-                                        if r < 0 {
-                                            let e = std::io::Error::last_os_error();
-                                            if e.kind() != std::io::ErrorKind::WouldBlock
-                                                && e.kind() != std::io::ErrorKind::Interrupted
-                                            {
-                                                break;
+                                        let v = crate::virtio_pci_net::NET_TX_POLL
+                                            .load(std::sync::atomic::Ordering::Acquire);
+                                        if v != 0 {
+                                            let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
+                                            let next_avail = (v & 0xFFFF) as u16;
+                                            let mut b = [0u8; 2];
+                                            if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok() {
+                                                let idx = u16::from_le_bytes(b);
+                                                if idx != next_avail { kick_ready = true; break; }
                                             }
                                         }
                                         if std::time::Instant::now() >= deadline { break; }
@@ -1426,6 +1432,10 @@ impl MicroVm {
                                     }
                                     if kick_ready {
                                         poll_ns = (poll_ns * 2).min(poll_max_ns);
+                                        // drain the eventfd so the next blocking poll does not
+                                        // spin on a stale kick
+                                        let mut b = [0u8; 8];
+                                        unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
                                     } else {
                                         poll_ns = 0;
                                     }
