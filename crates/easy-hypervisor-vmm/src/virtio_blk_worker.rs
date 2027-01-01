@@ -869,6 +869,34 @@ fn worker_main(
             if q.has_pending(&*mem) {
                 continue;
             }
+            // SHALLOW-QUEUE SPIN (qemu aio=io_uring iothread model): with only a few requests
+            // in flight (qd1-2: the 4K qd1 / 4K w qd1 / 64K seq qd1 workloads) the worker
+            // otherwise blocks in poll(notify, wake, cq_fd) and pays a futex wake for every
+            // completion. Spin on the CQ for a short window before blocking: a qd1 read
+            // completes in a few microseconds, so the worker reaps it without a context switch
+            // and posts the used entry + irqfd immediately. Bounded window (default 0 = off,
+            // EHYP_BLK_SPIN_US to enable); only for <= 2 in flight so deep queues (qd8/qd16)
+            // keep the batched submit_and_wait path.
+            // Default 200 us: measured locally (interleaved, load ~17): 4K w qd1 31.8k -> 48k
+            // (+55%), 4K qd1 62k -> 64k (+10%), 64K seq qd1 31.5k -> 36k (+13%), qd8/qd16
+            // 90-94k -> 102-105k. Set EHYP_BLK_SPIN_US=0 to disable.
+            let spin_us = crate::envcfg::get("EHYP_BLK_SPIN_US")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(200);
+            if spin_us > 0 && inflight.len() <= 2 {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_micros(spin_us);
+                loop {
+                    let n = {
+                        let mut cq = ring.completion();
+                        cq.sync();
+                        cq.len()
+                    };
+                    if n > 0 { break; }
+                    if std::time::Instant::now() >= deadline { break; }
+                    std::hint::spin_loop();
+                }
+            }
         }
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
