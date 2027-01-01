@@ -91,6 +91,8 @@ pub struct VirtioPciNet {
     pending_tx_irq: u64,
     /// Advanced TX batches since the last irqfd write (caps TX interrupts at 1/TX_IRQ_EVERY).
     tx_batches: u32,
+    /// Deadline for a deferred TX completion interrupt (EHYP_NET_COALESCE_US coalescing).
+    tx_irq_deadline: Option<std::time::Instant>,
     /// Per-queue direct completion eventfd (TX queues): the net worker writes it on completion and
     /// KVM injects the guest's MSI-X vector directly (no vCPU exit, no drain_pci_msi ioctl).
     #[cfg(unix)]
@@ -108,12 +110,41 @@ impl VirtioPciNet {
     fn signal_tx_done<M: GuestMem>(&mut self, q: usize, before: u16, mem: &M) {
         #[cfg(unix)]
         {
-            if self.core.event_idx_allows(q, before, mem) {
+            // Interrupt coalescing for the one-frame-per-kick netbench shape: when the TX ring
+            // is drained (worker caught up) we do NOT raise the completion interrupt every frame
+            // — that costs a KVM irqfd + guest ISR + re-kick per frame (~half the round trip).
+            // Instead defer the completion irqfd until either TX_IRQ_EVERY advanced batches or
+            // EHYP_NET_COALESCE_US has elapsed since the first deferred completion (measured in
+            // the worker loop via flush_due_tx_irq). The guest's TX queue fills with a few
+            // in-flight frames; when the interrupt finally fires, its NAPI handler reclaims all
+            // of them at once. A guest that stops sending (idle) gets the interrupt on the next
+            // worker wake-up (poll timeout) so a single frame never waits forever.
+            let allow = self.core.event_idx_allows(q, before, mem);
+            if allow {
                 self.pending_tx_irq |= 1u64 << q;
                 self.tx_batches = self.tx_batches.wrapping_add(1);
                 let drained = self.core.queues.get(q).map(|qq| !qq.has_pending(mem)).unwrap_or(true);
-                if self.tx_batches >= TX_IRQ_EVERY || drained {
-                    self.flush_tx_irq();
+                let coalesce_us = crate::envcfg::get("EHYP_NET_COALESCE_US")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if coalesce_us == 0 {
+                    if self.tx_batches >= TX_IRQ_EVERY || drained {
+                        self.flush_tx_irq();
+                    }
+                } else {
+                    if self.tx_irq_deadline.is_none() {
+                        self.tx_irq_deadline = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_micros(coalesce_us),
+                        );
+                    }
+                    let due = self
+                        .tx_irq_deadline
+                        .map(|d| std::time::Instant::now() >= d)
+                        .unwrap_or(false);
+                    if self.tx_batches >= TX_IRQ_EVERY || due {
+                        self.flush_tx_irq();
+                    }
                 }
             }
         }
@@ -128,6 +159,7 @@ impl VirtioPciNet {
     fn flush_tx_irq(&mut self) {
         let bits = std::mem::take(&mut self.pending_tx_irq);
         self.tx_batches = 0;
+        self.tx_irq_deadline = None;
         if bits == 0 {
             return;
         }
@@ -186,6 +218,7 @@ impl VirtioPciNet {
             direct: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_tx_irq: 0,
             tx_batches: 0,
+            tx_irq_deadline: None,
             #[cfg(unix)]
             direct_irq_fds: (0..(pairs as usize * 2 + 1)).map(|_| None).collect(),
         }
@@ -949,6 +982,15 @@ impl PciDeviceInfo for VirtioPciNet {
         #[cfg(not(unix))]
         {
             Vec::new()
+        }
+    }
+    fn flush_due_tx_irq(&mut self) {
+        if self.pending_tx_irq != 0 {
+            if let Some(d) = self.tx_irq_deadline {
+                if std::time::Instant::now() >= d {
+                    self.flush_tx_irq();
+                }
+            }
         }
     }
     fn service_kick(&mut self, qidx: u32, mem: &crate::virtio_iommu::DmaView<'_>) {

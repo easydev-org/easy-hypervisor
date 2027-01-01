@@ -1393,13 +1393,33 @@ impl MicroVm {
                                 kick_ready = false;
                                 n = 1; // already drained the eventfd in the busy-poll
                             } else {
+                                // With TX-irq coalescing enabled the worker also polls with a
+                                // short timeout so a deferred completion interrupt fires for an
+                                // idle guest (the queue drained and no further kick arrives).
+                                let coalesce_us = crate::envcfg::get("EHYP_NET_COALESCE_US")
+                                    .and_then(|v| v.parse::<u64>().ok())
+                                    .unwrap_or(0);
                                 let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                                let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
+                                let pr = unsafe { libc::poll(&mut pfd, 1, if coalesce_us > 0 { 50 } else { -1 }) };
                                 if pr < 0 {
                                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
                                     break;
                                 }
-                                if pr == 0 { continue; }
+                                if pr == 0 {
+                                    if coalesce_us > 0 {
+                                        let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(br) = d.pci.as_mut() {
+                                            for slot in br.slots.iter_mut() {
+                                                let id = slot.dev_obj.device_id();
+                                                if id != 0x1041 && id != 0x1000 { continue; }
+                                                slot.dev_obj.flush_due_tx_irq();
+                                                break;
+                                            }
+                                        }
+                                        d.drain_pci_msi(&ctx);
+                                    }
+                                    continue;
+                                }
                                 n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
                                 if n < 0 {
                                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
