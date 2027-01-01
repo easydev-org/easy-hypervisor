@@ -890,7 +890,10 @@ fn worker_main(
             if poll_max_ns > 0 && blk_poll_ns > 0 && inflight.len() <= 2 {
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_nanos(blk_poll_ns);
-                let mut kicked = false;
+                // QEMU parity (block/io_uring.c qemu_luring_poll_cb): the iothread's poll
+                // callback checks `io_uring_cq_ready(&s->ring)` only — a shared-memory read of
+                // the CQ ring, no syscall. Do not read the notify eventfd per iteration (that
+                // was a syscall on every spin); check it once after the window instead.
                 loop {
                     let n = {
                         let mut cq = ring.completion();
@@ -898,18 +901,17 @@ fn worker_main(
                         cq.len()
                     };
                     if n > 0 { break; }
-                    // A new guest kick during the poll means the ring has more chains to
-                    // submit; drain the eventfd and go back to the top of the loop instead of
-                    // falling into the blocking poll.
-                    let mut kb = [0u8; 8];
-                    let kr = unsafe {
-                        libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8)
-                    };
-                    if kr > 0 { kicked = true; break; }
                     if std::time::Instant::now() >= deadline { break; }
                     std::hint::spin_loop();
                 }
-                if kicked { continue; }
+                // A new guest kick during the poll means the ring has more chains to submit:
+                // drain the eventfd (one syscall) and go back to the top of the loop instead of
+                // falling into the blocking poll.
+                let mut kb = [0u8; 8];
+                let kr = unsafe {
+                    libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8)
+                };
+                if kr > 0 { continue; }
             }
             // adjust_polling_time with block_ns = the whole iteration time.
             if poll_max_ns > 0 {
