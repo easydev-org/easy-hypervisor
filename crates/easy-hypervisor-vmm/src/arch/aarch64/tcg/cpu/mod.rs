@@ -101,6 +101,24 @@ const EC_UNKNOWN: u32 = 0x00;
 const EC_SVC64: u32 = 0x15;
 const EC_IABORT_LOWER: u32 = 0x20;
 const EC_DABORT_LOWER: u32 = 0x24;
+
+thread_local! {
+    /// Ring of recent synchronous exceptions: (n, el, pc, ec, iss, far, x30, x0, x1).
+    pub(crate) static ABORT_RING: std::cell::RefCell<Vec<(u64, u8, u64, u32, u32, u64, u64, u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Dump the recent synchronous-exception ring (used from the bugcheck dump in machine.rs).
+pub(crate) fn dump_abort_ring(kbase: u64) {
+    ABORT_RING.with(|r| {
+        let r = r.borrow();
+        eprintln!("[bugcheck-abort-ring] last {} sync exceptions:", r.len());
+        for &(n, el, pc, ec, iss, far, x30, x0, x1) in r.iter() {
+            eprintln!("[ring] n={} el={} pc={:#x} (rva={:#x}) ec={:#x} iss={:#x} far={:#x} x30={:#x} (rva={:#x}) x0={:#x} x1={:#x}",
+                n, el, pc, pc.wrapping_sub(kbase), ec, iss, far, x30, x30.wrapping_sub(kbase), x0, x1);
+        }
+    });
+}
 const EC_BRK: u32 = 0x3c;
 
 /// Why an instruction did not complete. Boxed so that `Result<T, Ex>` stays two words wide
@@ -578,6 +596,18 @@ impl Aarch64 {
                 // fire millions of times and flood the log / disk.
                 static EXC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let exc_n = EXC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Diagnostic: EHYP_ARM_ABORT_TRACE=1 logs every synchronous exception (capped).
+                if crate::envcfg::flag("EHYP_ARM_ABORT_TRACE") && exc_n < 200_000 {
+                    eprintln!("[abort] n={} el={} pc={:#x} ec={:#x} iss={:#x} far={:#x} x30={:#x} x0={:#x} x1={:#x}",
+                        exc_n, self.el, self.pc, ec, iss, far.unwrap_or(0), self.x[30], self.x[0], self.x[1]);
+                }
+                // Always keep the last few sync exceptions in a ring so a later bugcheck dump can
+                // show what preceded it (no env flag needed; cheap).
+                ABORT_RING.with(|r| {
+                    let mut r = r.borrow_mut();
+                    if r.len() >= 48 { r.remove(0); }
+                    r.push((exc_n, self.el as u8, self.pc, ec, iss, far.unwrap_or(0), self.x[30], self.x[0], self.x[1]));
+                });
                 // EHYP_ARM_BUGCHECK_TRACE=1: print any return address (x30) within KeBugCheck /
                 // bugcheck-related code (RVA 0x25ba00..0x25d000) — tells us the caller + bugcheck code.
                 // EHYP_ARM_BUGCHECK_DATA=1: on a kernel BRK at low bits 0x1370

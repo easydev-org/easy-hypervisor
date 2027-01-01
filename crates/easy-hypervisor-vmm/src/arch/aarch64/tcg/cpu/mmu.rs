@@ -167,12 +167,15 @@ impl Aarch64 {
         let tbl_bits = (iasize.saturating_sub(start_shift)).max(3); // log2(entries of the first-level table)
         let mut table = ttbr & 0x0000_ffff_ffff_ffff & !((1u64 << tbl_bits) - 1);
         let (mut aptable, mut uxnt, mut pxnt) = (0u8, false, false);
+        let mut leaf_pa: Option<u64> = None;
         let leaf = loop {
             let shift = 12 + 9 * (3 - level);
             let mask = if level == start { (1u64 << (iasize - shift)) - 1 } else { 0x1ff };
             let idx = (canon >> shift) & mask;
+            let entry_pa = table + idx * 8;
+            leaf_pa = Some(entry_pa);
             let desc = bus
-                .read(table + idx * 8, 8)
+                .read(entry_pa, 8)
                 .map_err(|_| self.fault(acc, va, 0x14 + level as u32))?; // external abort on walk
             if desc & 1 == 0 {
                 return Err(self.fault(acc, va, 0x04 + level as u32));
@@ -199,7 +202,19 @@ impl Aarch64 {
         };
         let (desc, level) = leaf;
         if desc >> 10 & 1 == 0 {
-            return Err(self.fault(acc, va, 0x08 + level as u32)); // access flag
+            // Hardware access-flag update is not advertised (ID_AA64MMFR1_EL1.HAFDBS=0), so a
+            // software AF fault is the architecturally expected behavior. But Windows' image
+            // pages are created with AF=0 by winload and its system-fault path treats a fault on
+            // a PXN=UXN=1 leaf as an NX execution violation -> bugcheck 0xFC (MiCheckSystemNxFault)
+            // before ever retrying with AF.  Set the AF bit in memory and continue instead, like
+            // a CPU that performs hardware AF updates.
+            if !crate::envcfg::flag("EHYP_ARM_NO_AF_FIX") {
+                if let Some(pa) = leaf_pa {
+                    let _ = bus.write(pa, 8, desc | (1u64 << 10));
+                }
+            } else {
+                return Err(self.fault(acc, va, 0x08 + level as u32)); // access flag
+            }
         }
         let shift = 12 + 9 * (3 - level);
         let pa_base = desc & 0x0000_ffff_ffff_f000 & !((1u64 << shift) - 1);

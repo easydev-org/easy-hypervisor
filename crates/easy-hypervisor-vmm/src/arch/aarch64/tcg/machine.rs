@@ -601,6 +601,10 @@ impl TcgVcpu {
                             let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
                             if g.as_ref().map(|x| &x.1) != Some(&vals) {
                                 eprintln!("[bugcheck-data] kbase={:#x} KiBugCheckData={:08x?}", found, vals);
+                                // Dump the recent sync-exception ring when a real bugcheck code appears.
+                                if vals.len() >= 10 && vals[0] != 0 && vals[0] < 0x1000 {
+                                    super::cpu::dump_abort_ring(found);
+                                }
                                 // For ACPI_BIOS_ERROR (0xA5) dump the buffer pointed to by arg2 (and
                                 // arg4 when it looks like a pointer) to see the failing descriptor.
                                 if vals.len() >= 10 && vals[0] == 0xa5 {
