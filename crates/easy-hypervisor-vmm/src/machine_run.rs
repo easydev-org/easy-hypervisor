@@ -1351,27 +1351,36 @@ impl MicroVm {
                         let timing = crate::envcfg::flag("EHYP_NET_TIMING");
                         let mut tt = [0u64; 5]; // kicks, wait_ns, lock_ns, svc_ns, drain_ns
                         let mut t_last = std::time::Instant::now();
+                        // Set when the busy-poll below already consumed a kick from the eventfd;
+                        // the next iteration must service it without polling again.
+                        let mut kick_ready = false;
                         loop {
                             // Wait for the kick eventfd, then drain every accumulated kick with a
                             // non-blocking read loop before servicing ONCE. The eventfd counter
                             // accumulates (one per guest queue notify), so a burst collapses into
                             // one process_tx pass (which drains the whole avail ring) instead of
                             // one lock + pass per kick.
-                            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                            let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
-                            if pr < 0 {
-                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                break;
+                            let mut n: isize;
+                            if kick_ready {
+                                kick_ready = false;
+                                n = 1; // already drained the eventfd in the busy-poll
+                            } else {
+                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                                let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
+                                if pr < 0 {
+                                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                                    break;
+                                }
+                                if pr == 0 { continue; }
+                                n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                                if n < 0 {
+                                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                                    break;
+                                }
                             }
-                            if pr == 0 { continue; }
                             let t_wake = std::time::Instant::now();
                             if timing {
                                 tt[1] += t_wake.duration_since(t_last).as_nanos() as u64;
-                            }
-                            let mut n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
-                            if n < 0 {
-                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                break;
                             }
                             while n > 0 {
                                 n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
@@ -1416,23 +1425,34 @@ impl MicroVm {
                             // poll(fd, SPIN_US) for a few rounds; if the queue stays quiet,
                             // fall back to the blocking poll(-1) above. The window is
                             // bounded so an idle NIC still sleeps (no 100% CPU spin).
+                            // Default OFF: measured locally net TX 510k -> 193k with the
+                            // busy-poll (it competes with the vCPU core and, with the drained
+                            // flush, raises one IRQ per frame). Kept as an env knob to test in
+                            // nested-KVM CI where wake latency dominates.
                             let spin_us = crate::envcfg::get("EHYP_NET_SPIN_US")
                                 .and_then(|v| v.parse::<u64>().ok())
-                                .unwrap_or(2000);
+                                .unwrap_or(0);
                             if spin_us > 0 {
+                                // True busy-poll: non-blocking read() until the next kick or the
+                                // window expires. (poll(fd, timeout>0) would sleep in the kernel
+                                // and pay the same wake latency we are trying to avoid.)
                                 let deadline = std::time::Instant::now()
                                     + std::time::Duration::from_micros(spin_us);
-                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                                 loop {
-                                    let now = std::time::Instant::now();
-                                    if now >= deadline { break; }
-                                    let left = deadline.duration_since(now).as_micros().min(200) as i32;
-                                    let rc = unsafe { libc::poll(&mut pfd, 1, left.max(1)) };
-                                    if rc > 0 && pfd.revents & libc::POLLIN != 0 {
-                                        // Kick arrived: loop back to the blocking read at the
-                                        // top, which drains the eventfd and services the queue.
-                                        break;
+                                    let n = unsafe {
+                                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8)
+                                    };
+                                    if n > 0 { kick_ready = true; break; }
+                                    if n < 0 {
+                                        let e = std::io::Error::last_os_error();
+                                        if e.kind() != std::io::ErrorKind::WouldBlock
+                                            && e.kind() != std::io::ErrorKind::Interrupted
+                                        {
+                                            break;
+                                        }
                                     }
+                                    if std::time::Instant::now() >= deadline { break; }
+                                    std::hint::spin_loop();
                                 }
                             }
                         }
