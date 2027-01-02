@@ -741,39 +741,45 @@ fn worker_main(
             ];
             let hold = shared.hold.load(Ordering::SeqCst);
             let iter_start = std::time::Instant::now();
-            let mut rc = if hold {
-                unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
-            } else if poll_max_ns > 0 && blk_poll_ns > 0 {
-                let ts = libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: blk_poll_ns as libc::c_long,
-                };
-                unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &ts, std::ptr::null()) }
-            } else {
-                unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) }
-            };
-            // QEMU parity: the host notifier poll callback checks the avail ring directly, so a
-            // guest kick whose eventfd has not yet woken ppoll is still picked up in this pass.
-            if rc == 0 && !hold && poll_max_ns > 0 && blk_poll_ns > 0 {
-                let v = BLK_AVAIL.load(std::sync::atomic::Ordering::Acquire);
-                if v != 0 {
-                    let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
-                    let next_avail = (v & 0xFFFF) as u16;
-                    let mut b = [0u8; 2];
-                    if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
-                        && u16::from_le_bytes(b) != next_avail
-                    {
-                        rc = 1;
+            // QEMU poll mode: run_poll_handlers busy-polls the host notifier's poll callback
+            // (avail ring non-empty — a guest memory read, no syscalls) for up to poll_ns before
+            // falling back to the fd-monitor wait. Do NOT sleep in ppoll for the poll window:
+            // a kick arriving during a ppoll sleep pays a kernel wakeup, while QEMU's iothread
+            // is spinning on the ring and sees the new avail.idx immediately.
+            let mut have_work = false;
+            if !hold && poll_max_ns > 0 && blk_poll_ns > 0 {
+                let deadline = iter_start + std::time::Duration::from_nanos(blk_poll_ns);
+                loop {
+                    let v = BLK_AVAIL.load(std::sync::atomic::Ordering::Acquire);
+                    if v != 0 {
+                        let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
+                        let next_avail = (v & 0xFFFF) as u16;
+                        let mut b = [0u8; 2];
+                        if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
+                            && u16::from_le_bytes(b) != next_avail
+                        {
+                            have_work = true;
+                            break;
+                        }
                     }
+                    if std::time::Instant::now() >= deadline { break; }
+                    std::hint::spin_loop();
                 }
             }
-            if rc > 0 {
-                for pfd in fds.iter() {
-                    if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
-                        let mut b = [0u8; 8];
-                        // SAFETY: eventfd counter read on a valid registered eventfd.
-                        unsafe {
-                            libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
+            if !have_work {
+                let rc = if hold {
+                    unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
+                } else {
+                    unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) }
+                };
+                if rc > 0 {
+                    for pfd in fds.iter() {
+                        if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                            let mut b = [0u8; 8];
+                            // SAFETY: eventfd counter read on a valid registered eventfd.
+                            unsafe {
+                                libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
+                            }
                         }
                     }
                 }
@@ -956,13 +962,15 @@ fn worker_main(
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(32_768);
             let iter_start = std::time::Instant::now();
-            if poll_max_ns > 0 && blk_poll_ns > 0 && inflight.len() <= 2 {
+            if poll_max_ns > 0 && blk_poll_ns > 0 {
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_nanos(blk_poll_ns);
-                // QEMU parity (block/io_uring.c qemu_luring_poll_cb): the iothread's poll
-                // callback checks `io_uring_cq_ready(&s->ring)` only — a shared-memory read of
-                // the CQ ring, no syscall. Do not read the notify eventfd per iteration (that
-                // was a syscall on every spin); check it once after the window instead.
+                // QEMU poll mode (try_poll_mode -> run_poll_handlers -> run_poll_handlers_once):
+                // busy-poll the registered poll handlers for up to poll_ns with no syscalls.
+                // Handlers here: the io_uring poll callback (block/io_uring.c
+                // qemu_luring_poll_cb = io_uring_cq_ready) and the host notifier's poll callback
+                // (virtio_queue_host_notifier_aio_poll = avail ring non-empty). If either makes
+                // progress the poll ends and the handler runs.
                 loop {
                     let n = {
                         let mut cq = ring.completion();
@@ -970,14 +978,20 @@ fn worker_main(
                         cq.len()
                     };
                     if n > 0 { break; }
+                    let v = BLK_AVAIL.load(std::sync::atomic::Ordering::Acquire);
+                    if v != 0 {
+                        let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
+                        let next_avail = (v & 0xFFFF) as u16;
+                        let mut b = [0u8; 2];
+                        if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
+                            && u16::from_le_bytes(b) != next_avail
+                        {
+                            break;
+                        }
+                    }
                     if std::time::Instant::now() >= deadline { break; }
                     std::hint::spin_loop();
                 }
-                // QEMU parity: the poll callback never reads the kick eventfd (fd readiness is
-                // the fd monitor's job, not the poll handler's). Do not read notify_fd here: a
-                // kick that arrives during the window leaves notify_fd readable, so the
-                // top-of-loop poll() returns immediately; and when the window caught the CQE
-                // this saved a syscall on every completion.
             }
             // adjust_polling_time with block_ns = the whole iteration time.
             if poll_max_ns > 0 {
