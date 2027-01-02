@@ -70,6 +70,8 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 pub(crate) const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 /// The 12-byte virtio-net header (struct virtio_net_hdr_v1, num_buffers omitted for non-MRG).
 const NET_HDR_LEN: usize = 12;
+/// QEMU virtio-net `TX_BURST` (include/hw/virtio/virtio-net.h): max packets per flush pass.
+const TX_BURST: usize = 256;
 /// Default MAC (locally administered), matching the shape qemu gives a microvm NIC.
 // QEMU's default NIC MAC (also used by e1000 and bound to net0 in the Solaris/illumos
 // FileOS NCP). Solaris nwamd only plumbs the interface whose MAC matches its NCP entry.
@@ -592,9 +594,11 @@ impl VirtioNetMmio {
         // allocating a temporary per descriptor.
         let mut frame: Vec<u8> = Vec::with_capacity(2048);
         let mut any_used = false;
+        // QEMU virtio_net_flush_tx processes up to TX_BURST (256) packets per pass and stops
+        // there (the TX bh is rescheduled for the rest). Use the same burst size.
         for _round in 0..1000 {
         let mut ring = std::mem::take(&mut self.queues[tx_q]);
-        let drained = ring.drain_limited(mem, 64, |_head, chain| {
+        let drained = ring.drain_limited(mem, TX_BURST, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
             frame.clear();
             for (i, d) in chain.iter().enumerate() {
