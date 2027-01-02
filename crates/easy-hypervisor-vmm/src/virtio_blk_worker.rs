@@ -646,31 +646,9 @@ fn worker_main(
     // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
-    // QEMU iothread adaptive poll window for the shallow-queue CQ poll above.
-    let mut blk_poll_ns: u64 = 0;
-    // Read once: envcfg::get takes the global cache mutex and clones a String per call, which was
-    // a measurable per-pass cost on the qd1 hot path (QEMU has no such per-iteration lookup).
-    // QEMU iothread default poll_max_ns = 32768. Own measurements: 32us busy-polling helps a
-    // DEEP queue (4K qd8/qd16 +15..28%) but hurts qd1 (4K qd1 ~-35%) because the worker burns
-    // vCPU-shared CPU while the guest waits for the completion IRQ. So the poll window is only
-    // enabled while the queue is actually deep (more than one request in flight) — qd1 keeps the
-    // plain blocking wait. EHYP_BLK_POLL_MAX_NS overrides the cap (0 = disable completely).
-    let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(32_768);
-    // Shared avail-ring state for the ppoll-time check (QEMU virtio_queue_host_notifier_aio_poll:
-    // `vq->vring.desc && !virtio_queue_empty(vq)`): bit 63 = ready && desc != 0, bits 48..63 =
-    // avail ring GPA, bits 0..16 = next_avail. Written whenever the geometry changes or next_avail
-    // advances, read by the idle wait below.
-    static BLK_AVAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let publish_avail = |q: &Ring| {
-        let v = if q.ready && q.desc != 0 && q.avail != 0 {
-            (1u64 << 63) | ((q.avail & 0xFFFF_FFFF_FFFF) << 16) | (q.next_avail as u64)
-        } else {
-            0
-        };
-        BLK_AVAIL.store(v, std::sync::atomic::Ordering::Release);
-    };
+    // Event-loop model (Cloud Hypervisor BlockEpollHandler): the worker blocks in poll() on
+    // the guest kick (notify_fd), the wake fd and (when I/O is in flight) the io_uring completion
+    // eventfd — no busy-poll, no adaptive polling state machine.
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
@@ -723,39 +701,25 @@ fn worker_main(
                 }
             }
         } else {
-            // QEMU iothread adaptive polling also covers the idle gap after a completion: in
-            // poll mode the host notifier's poll callback checks the avail ring directly, so a
-            // qd1 guest that posts its next request within poll_ns is picked up without a
-            // blocking wait + futex wake. Use ppoll with the nanosecond poll window (poll(2)
-            // only has millisecond resolution); when poll_ns is 0 this is the plain blocking wait.
+            // No I/O in flight: block on the guest kick (notify_fd) / wake fd until new work
+            // arrives (Cloud Hypervisor BlockEpollHandler::run blocks in epoll_wait(-1)).
             let mut fds = [
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             ];
             let hold = shared.hold.load(Ordering::SeqCst);
-            // QEMU poll mode: run_poll_handlers busy-polls the host notifier's poll callback
-            // (avail ring non-empty — a guest memory read, no syscalls) for up to poll_ns before
-            // falling back to the fd-monitor wait. Do NOT sleep in ppoll for the poll window:
-            // a kick arriving during a ppoll sleep pays a kernel wakeup, while QEMU's iothread
-            // is spinning on the ring and sees the new avail.idx immediately.
-            // The queue is empty (between requests): no poll window here — a spinning worker
-            // only competes with the vCPU; the poll window is gated to deep queues above.
-            blk_poll_ns = 0;
-            let have_work = false;
-            if !have_work {
-                let rc = if hold {
-                    unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
-                } else {
-                    unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) }
-                };
-                if rc > 0 {
-                    for pfd in fds.iter() {
-                        if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
-                            let mut b = [0u8; 8];
-                            // SAFETY: eventfd counter read on a valid registered eventfd.
-                            unsafe {
-                                libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
-                            }
+            let rc = if hold {
+                unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
+            } else {
+                unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) }
+            };
+            if rc > 0 {
+                for pfd in fds.iter() {
+                    if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                        let mut b = [0u8; 8];
+                        // SAFETY: eventfd counter read on a valid registered eventfd.
+                        unsafe {
+                            libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
                         }
                     }
                 }
@@ -777,7 +741,6 @@ fn worker_main(
             }
             if q.ready && q.has_pending(&*mem) {
                 let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
-        publish_avail(&q);
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -844,11 +807,9 @@ fn worker_main(
                 last_geom = new_geom;
             }
             if !g.ready {
-                publish_avail(&q);
-                continue;
+                        continue;
             }
         }
-        publish_avail(&q);
 
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         // Deliver the completion interrupt right after reaping, BEFORE the next
@@ -893,84 +854,16 @@ fn worker_main(
                 shared.completion.signal();
             }
         }
-        // Deep queue: if more requests were just submitted and the guest may have posted more,
-        // reap what is ready and submit again WITHOUT blocking in submit_and_wait(1) — blocking
-        // there waits for >=1 completion and serialises a qd8 batch. Only block when the avail
-        // ring is empty (nothing more to submit) and requests are in flight.
+        // Submit newly queued SQEs (a completion-only pass must not pay an extra io_uring_enter).
+        // If the guest has more work pending we loop straight back; otherwise the top of the loop
+        // blocks in poll(notify, wake, cq_fd) — Cloud Hypervisor BlockEpollHandler model.
         if !inflight.is_empty() {
-            // Submit only when service_ring actually queued new SQEs: a completion-only pass
-            // (no new guest chains) must not pay an extra io_uring_enter syscall.
             if ring.submission().len() > 0 {
                 let _ = ring.submit();
             }
             if q.has_pending(&*mem) {
                 continue;
             }
-            // QEMU iothread adaptive polling (util/aio-posix.c adjust_polling_time;
-            // iothread.c IOTHREAD_POLL_MAX_NS_DEFAULT=32768): the io_uring iothread polls its
-            // completion queue for up to poll_ns before blocking; the window starts at 4us,
-            // doubles on progress up to poll_max_ns, and resets to 0 when the iteration took
-            // longer than poll_max_ns. Same model as the virtio-net worker.
-            let iter_start = std::time::Instant::now();
-            // Adaptive gate: only a genuinely deep queue (more than one IO in flight) pays for
-            // the busy-poll window; a qd1 guest is waiting on this single completion and the
-            // spin would just steal the vCPU's core.
-            let deep_poll = poll_max_ns > 0 && inflight.len() > 1;
-            if deep_poll && blk_poll_ns > 0 {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_nanos(blk_poll_ns);
-                // QEMU poll mode (try_poll_mode -> run_poll_handlers -> run_poll_handlers_once):
-                // busy-poll the registered poll handlers for up to poll_ns with no syscalls.
-                // Handlers here: the io_uring poll callback (block/io_uring.c
-                // qemu_luring_poll_cb = io_uring_cq_ready) and the host notifier's poll callback
-                // (virtio_queue_host_notifier_aio_poll = avail ring non-empty). If either makes
-                // progress the poll ends and the handler runs.
-                loop {
-                    let n = {
-                        let mut cq = ring.completion();
-                        cq.sync();
-                        cq.len()
-                    };
-                    if n > 0 { break; }
-                    let v = BLK_AVAIL.load(std::sync::atomic::Ordering::Acquire);
-                    if v != 0 {
-                        let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
-                        let next_avail = (v & 0xFFFF) as u16;
-                        let mut b = [0u8; 2];
-                        if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
-                            && u16::from_le_bytes(b) != next_avail
-                        {
-                            // The kick that posted this work is still pending on notify_fd; drain
-                            // it now so the idle wait does not wake on a stale kick and run an
-                            // extra empty pass (one wasted busy-poll window per qd1 IO).
-                            let mut kb = [0u8; 8];
-                            unsafe { libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8) };
-                            break;
-                        }
-                    }
-                    if std::time::Instant::now() >= deadline { break; }
-                    std::hint::spin_loop();
-                }
-            }
-            // adjust_polling_time with block_ns = the whole iteration time.
-            if !deep_poll {
-                blk_poll_ns = 0;
-            } else {
-                let block_ns = iter_start.elapsed().as_nanos() as u64;
-                if block_ns <= blk_poll_ns {
-                    // sweet spot: keep
-                } else if block_ns > poll_max_ns {
-                    blk_poll_ns = 0;
-                } else if blk_poll_ns < poll_max_ns {
-                    blk_poll_ns = if blk_poll_ns == 0 { 4_000 } else { (blk_poll_ns * 2).min(poll_max_ns) };
-                }
-            }
-            // NOTE: a similar spin after a completed qd1 request (posted && inflight empty)
-            // was tried and REVERTED: spinning for the next kick right after writing the
-            // completion irqfd blocked the worker from reaching the loop top to service a
-            // notify that had already been consumed by the spin (the OVMF/boot path hung in
-            // local testing). The <=2-in-flight CQ spin above is the only safe place to spin
-            // because it checks the notify fd before blocking.
         }
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();

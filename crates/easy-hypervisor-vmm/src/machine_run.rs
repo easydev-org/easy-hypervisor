@@ -1352,108 +1352,31 @@ impl MicroVm {
                 std::thread::Builder::new()
                     .name("ehyp-netpci".into())
                     .spawn(move || {
+                        // Cloud Hypervisor NetEpollHandler model (virtio-devices/src/net.rs):
+                        // one blocking epoll/poll on the queue kick eventfds — no busy-poll, no
+                        // adaptive polling state machine, no CPU pinning. Each readiness drains
+                        // the eventfd(s) and services the queue (TX/control/RX), then the
+                        // completion interrupt is raised (direct irqfd / MSI-X).
                         let mut buf = [0u8; 8];
-                        // Optional CPU pinning for the net worker (EHYP_NET_PIN=<cpu>).
-                        if let Some(cpu) = crate::envcfg::get("EHYP_NET_PIN")
-                            .and_then(|v| v.parse::<usize>().ok())
-                        {
-                            #[cfg(target_os = "linux")]
-                            unsafe {
-                                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                                libc::CPU_ZERO(&mut set);
-                                libc::CPU_SET(cpu, &mut set);
-                                let _ = libc::sched_setaffinity(
-                                    0,
-                                    std::mem::size_of::<libc::cpu_set_t>(),
-                                    &set,
-                                );
-                            }
-                            #[cfg(not(target_os = "linux"))]
-                            let _ = cpu;
-                        }
-                        let timing = crate::envcfg::flag("EHYP_NET_TIMING");
-                        let mut tt = [0u64; 5]; // kicks, wait_ns, lock_ns, svc_ns, drain_ns
-                        let mut t_last = std::time::Instant::now();
                         let mut fds: Vec<libc::pollfd> = owned
                             .iter()
                             .map(|(_, fd)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 })
                             .collect();
                         let mut ready: Vec<bool> = vec![false; owned.len()];
-                        const POLL_MAX_NS: u64 = 32_768;
-                        // EHYP_NET_POLL_MAX_NS overrides the cap; 0 disables the adaptive
-                        // busy-poll (default 32768 = QEMU IOTHREAD_POLL_MAX_NS).
-                        let poll_max_ns = crate::envcfg::get("EHYP_NET_POLL_MAX_NS")
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(POLL_MAX_NS);
-                        let mut poll_ns: u64 = 0;
                         loop {
+                            let pr = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                            if pr < 0 {
+                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                                break;
+                            }
                             let mut any_ready = false;
-                            let iter_start = std::time::Instant::now();
-                            // QEMU iothread adaptive polling (util/aio-posix.c
-                            // adjust_polling_time; iothread.c IOTHREAD_POLL_MAX_NS_DEFAULT):
-                            // while polling, check the guest TX avail ring directly
-                            // (virtio_queue_host_notifier_aio_poll) instead of waiting on the
-                            // eventfd; the device publishes the TX ring GPA and next_avail in
-                            // NET_TX_POLL (queue 1).
-                            if poll_max_ns > 0 && poll_ns > 0 {
-                                let deadline = iter_start + std::time::Duration::from_nanos(poll_ns);
-                                let mem = ctx.memory.clone();
-                                loop {
-                                    let v = crate::virtio_pci_net::NET_TX_POLL
-                                        .load(std::sync::atomic::Ordering::Acquire);
-                                    if v != 0 {
-                                        let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
-                                        let next_avail = (v & 0xFFFF) as u16;
-                                        let mut b = [0u8; 2];
-                                        if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
-                                            && u16::from_le_bytes(b) != next_avail
-                                        {
-                                            if let Some(i) = owned.iter().position(|(q, _)| *q == 1) {
-                                                ready[i] = true;
-                                                any_ready = true;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if std::time::Instant::now() >= deadline { break; }
-                                    std::hint::spin_loop();
+                            for (i, pfd) in fds.iter().enumerate() {
+                                if pfd.revents & libc::POLLIN != 0 {
+                                    ready[i] = true;
+                                    any_ready = true;
                                 }
                             }
-                            if !any_ready {
-                                // Blocking wait for any queue kick (eventfd).
-                                let pr = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-                                if pr < 0 {
-                                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                    break;
-                                }
-                                for (i, pfd) in fds.iter().enumerate() {
-                                    if pfd.revents & libc::POLLIN != 0 {
-                                        ready[i] = true;
-                                        any_ready = true;
-                                    }
-                                }
-                                if poll_max_ns > 0 {
-                                    // QEMU adjust_polling_time after a blocking wait: block_ns is
-                                    // the whole iteration time.
-                                    let block_ns = iter_start.elapsed().as_nanos() as u64;
-                                    if block_ns <= poll_ns {
-                                        // sweet spot
-                                    } else if block_ns > poll_max_ns {
-                                        poll_ns = 0;
-                                    } else if poll_ns < poll_max_ns {
-                                        poll_ns = if poll_ns == 0 { 4_000 } else { (poll_ns * 2).min(poll_max_ns) };
-                                    }
-                                }
-                            } else if poll_max_ns > 0 {
-                                let block_ns = iter_start.elapsed().as_nanos() as u64;
-                                if block_ns <= poll_ns {
-                                    // sweet spot
-                                } else if block_ns > poll_max_ns {
-                                    poll_ns = 0;
-                                } else if poll_ns < poll_max_ns {
-                                    poll_ns = (poll_ns * 2).min(poll_max_ns);
-                                }
-                            }
+                            if !any_ready { continue; }
                             // Drain every ready kick eventfd (the counter accumulates one per
                             // guest notify, so a burst collapses into one pass per queue).
                             for i in 0..owned.len() {
@@ -1465,15 +1388,10 @@ impl MicroVm {
                                     }
                                 }
                             }
-                            let t_wake = std::time::Instant::now();
-                            if timing {
-                                tt[1] += t_wake.duration_since(t_last).as_nanos() as u64;
-                            }
-                            // Service each queue that was ready (QEMU: the iothread dispatches
-                            // each virtqueue notifier and completion handler in one event loop).
-                            let t_lock0 = std::time::Instant::now();
+                            // Service each queue that was ready (CH NetEpollHandler::handle_event
+                            // dispatches each queue event and raises the interrupt from the
+                            // device's notify path).
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                            let t_lock1 = std::time::Instant::now();
                             let mem = ctx.memory.clone();
                             for i in 0..owned.len() {
                                 if !ready[i] { continue; }
@@ -1491,23 +1409,8 @@ impl MicroVm {
                                     }
                                 }
                             }
-                            let t_svc = std::time::Instant::now();
                             d.drain_pci_msi(&ctx);
-                            let t_drain = std::time::Instant::now();
-                            if timing {
-                                tt[0] += 1;
-                                tt[2] += t_lock1.duration_since(t_lock0).as_nanos() as u64;
-                                tt[3] += t_svc.duration_since(t_lock1).as_nanos() as u64;
-                                tt[4] += t_drain.duration_since(t_svc).as_nanos() as u64;
-                                t_last = t_drain;
-                                if tt[0] >= 200 {
-                                    eprintln!("NET_TIMING kicks={} wait_ns={} lock_ns={} svc_ns={} drain_ns={}",
-                                        tt[0], tt[1] / tt[0], tt[2] / tt[0], tt[3] / tt[0], tt[4] / tt[0]);
-                                    tt = [0; 5];
-                                }
-                            }
                             drop(d);
-                            let _ = &owned;
                         }
                     })
                     .ok();

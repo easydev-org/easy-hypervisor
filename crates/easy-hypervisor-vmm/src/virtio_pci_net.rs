@@ -92,21 +92,6 @@ pub struct VirtioPciNet {
     direct_irq_fds: Vec<Option<crate::sys::EventFd>>,
 }
 
-/// TX queue-1 ring state shared with the net worker thread for QEMU-style polling
-/// (`virtio_queue_host_notifier_aio_poll`: `vq->vring.desc && !virtio_queue_empty(vq)`):
-/// bit 63 = ready && desc != 0, bits 48..63 = avail ring GPA, bits 0..16 = next_avail.
-/// 0 = not ready. Updated by the device on queue setup and after each service pass.
-pub(crate) static NET_TX_POLL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn publish_tx_poll(q: &Queue) {
-    let v = if q.ready && q.desc != 0 && q.avail != 0 {
-        (1u64 << 63) | ((q.avail & 0xFFFF_FFFF_FFFF) << 16) | (q.next_avail as u64)
-    } else {
-        0
-    };
-    NET_TX_POLL.store(v, std::sync::atomic::Ordering::Release);
-}
-
 /// Legacy virtio-0.9.5 I/O-port BAR size: register window (0x00..) + virtio_net_config from 0x14.
 const LEGACY_IO_BAR_SIZE: u64 = 0x100;
 
@@ -234,7 +219,6 @@ impl VirtioPciNet {
         let bits = std::mem::take(&mut self.core.pending_notify);
         tracing::debug!(idx, bits, ctrl_used, "NET notify");
         if idx < self.core.queues.len() {
-            publish_tx_poll(&self.core.queues[if idx % 2 == 1 { idx } else { idx + 1 }.min(self.core.queues.len() - 1)]);
         }
         // Deliver the completion interrupt for each queue that passed the notify gate.
         for q in 0..64usize {
@@ -326,7 +310,6 @@ impl VirtioPciNet {
                 self.core.tp.status = v as u32;
                 if v == 0 {
                     self.core.queues = (0..(self.core.queue_pairs as usize * 2 + 1)).map(|_| Queue::new()).collect();
-                    NET_TX_POLL.store(0, std::sync::atomic::Ordering::Release);
                     self.msix.queue_vectors = vec![0xffff; self.core.queues.len()];
                     self.msix.config_vector = 0xffff;
                     // Full reset: forget the previous driver's feature negotiation, otherwise a
@@ -343,7 +326,6 @@ impl VirtioPciNet {
             CommonWrite::SetQueueSize(n) => self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX)),
             CommonWrite::SetQueueReady(en) => {
                 self.core.queues[qi].set_ready(en);
-                if qi == 1 { publish_tx_poll(&self.core.queues[1]); }
             }
             CommonWrite::SetQueueMsixVector(v) => {
                 if qi < self.msix.queue_vectors.len() {
@@ -356,7 +338,6 @@ impl VirtioPciNet {
                 let (mut d, mut a, mut u) = (q.desc, q.avail, q.used);
                 pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
                 q.desc = d; q.avail = a; q.used = u;
-                if qi == 1 { publish_tx_poll(&self.core.queues[1]); }
             }
             CommonWrite::None => {
                 // Device-specific: msix_config (0x10/0x11) with byte-split stores.
@@ -811,9 +792,6 @@ impl PciDeviceInfo for VirtioPciNet {
         #[cfg(unix)]
         {
             if self.legacy_mode {
-                return Vec::new();
-            }
-            if crate::envcfg::flag("EHYP_NET_VCPU_NOTIFY") {
                 return Vec::new();
             }
             let bar = self.modern_bar_index();
