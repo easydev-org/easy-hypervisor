@@ -169,10 +169,11 @@ mod tests {
         assert_eq!(d.queues.len(), 4);
         let cfg = d.config_bytes();
         assert_eq!(u16::from_le_bytes(cfg[34..36].try_into().unwrap()), 4, "num_queues");
-        // DEVICE_FEATURES word 0 has VIRTIO_BLK_F_MQ (bit 22).
+        // DEVICE_FEATURES word 0 has VIRTIO_BLK_F_MQ (feature bit 12, uapi linux/virtio_blk.h;
+        // the old test checked bit 22 which is not MQ).
         use crate::virtio_mmio::DevInfo;
         let feats = d.features_word(0);
-        assert_ne!(feats & (1 << 22), 0, "MQ offered");
+        assert_ne!(feats & (1 << 12), 0, "MQ offered");
         // Selecting queue 1 programs queues[1], not queues[0].
         let m = vm_memory::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
         d.write(QUEUE_SEL, &1u32.to_le_bytes(), &m);

@@ -415,7 +415,7 @@ impl VirtioBlkMmio {
             // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
             // `must provide VIRTIO_F_VERSION_1 feature`.
-            1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
+            1 => 1 | if crate::virtio_core::packed_offer() { 1 << 2 } else { 0 }, // VERSION_1 (+PACKED if EHYP_PACKED)
             _ => 0,
         }
     }
@@ -939,7 +939,7 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
             0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE) | if self.num_queues > 1 { 1u32 << 12 } else { 0 },
-            1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
+            1 => 1 | if crate::virtio_core::packed_offer() { 1 << 2 } else { 0 }, // VERSION_1 (+PACKED if EHYP_PACKED)
             _ => 0,
         }
     }
