@@ -650,15 +650,14 @@ fn worker_main(
     let mut blk_poll_ns: u64 = 0;
     // Read once: envcfg::get takes the global cache mutex and clones a String per call, which was
     // a measurable per-pass cost on the qd1 hot path (QEMU has no such per-iteration lookup).
-    // QEMU's iothread default poll_max_ns is 32768, but only handlers that registered a poll
-    // callback (io_uring / host notifier) are polled and QEMU falls out of poll mode as soon as
-    // the io_uring fd monitor has ready work; measured on this host, 32us busy-polling the blk
-    // ring window made qd1 SLOWER (4K qd1 39k vs 64k with polling off) because the worker burns
-    // vCPU-shared CPU while the guest is waiting on the completion IRQ. Default 0 = off
-    // (EHYP_BLK_POLL_MAX_NS=32768 restores the poll window).
+    // QEMU iothread default poll_max_ns = 32768. Own measurements: 32us busy-polling helps a
+    // DEEP queue (4K qd8/qd16 +15..28%) but hurts qd1 (4K qd1 ~-35%) because the worker burns
+    // vCPU-shared CPU while the guest waits for the completion IRQ. So the poll window is only
+    // enabled while the queue is actually deep (more than one request in flight) — qd1 keeps the
+    // plain blocking wait. EHYP_BLK_POLL_MAX_NS overrides the cap (0 = disable completely).
     let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(32_768);
     // Shared avail-ring state for the ppoll-time check (QEMU virtio_queue_host_notifier_aio_poll:
     // `vq->vring.desc && !virtio_queue_empty(vq)`): bit 63 = ready && desc != 0, bits 48..63 =
     // avail ring GPA, bits 0..16 = next_avail. Written whenever the geometry changes or next_avail
@@ -734,36 +733,15 @@ fn worker_main(
                 libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             ];
             let hold = shared.hold.load(Ordering::SeqCst);
-            let iter_start = std::time::Instant::now();
             // QEMU poll mode: run_poll_handlers busy-polls the host notifier's poll callback
             // (avail ring non-empty — a guest memory read, no syscalls) for up to poll_ns before
             // falling back to the fd-monitor wait. Do NOT sleep in ppoll for the poll window:
             // a kick arriving during a ppoll sleep pays a kernel wakeup, while QEMU's iothread
             // is spinning on the ring and sees the new avail.idx immediately.
-            let mut have_work = false;
-            if !hold && poll_max_ns > 0 && blk_poll_ns > 0 {
-                let deadline = iter_start + std::time::Duration::from_nanos(blk_poll_ns);
-                loop {
-                    let v = BLK_AVAIL.load(std::sync::atomic::Ordering::Acquire);
-                    if v != 0 {
-                        let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
-                        let next_avail = (v & 0xFFFF) as u16;
-                        let mut b = [0u8; 2];
-                        if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
-                            && u16::from_le_bytes(b) != next_avail
-                        {
-                            have_work = true;
-                            // Drain the kick eventfd that posted this work so the next idle
-                            // wait blocks instead of waking on a stale kick (extra empty pass).
-                            let mut kb = [0u8; 8];
-                            unsafe { libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8) };
-                            break;
-                        }
-                    }
-                    if std::time::Instant::now() >= deadline { break; }
-                    std::hint::spin_loop();
-                }
-            }
+            // The queue is empty (between requests): no poll window here — a spinning worker
+            // only competes with the vCPU; the poll window is gated to deep queues above.
+            blk_poll_ns = 0;
+            let have_work = false;
             if !have_work {
                 let rc = if hold {
                     unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) }
@@ -780,21 +758,6 @@ fn worker_main(
                             }
                         }
                     }
-                }
-            }
-            // adjust_polling_time: grow on a prompt kick (the guest keeps the queue busy),
-            // reset when the wait outlived poll_max_ns (queue idle). Runs even when
-            // blk_poll_ns == 0 so the window can start (4us) after the first prompt kick.
-            if poll_max_ns > 0 && !hold {
-                let block_ns = iter_start.elapsed().as_nanos() as u64;
-                if block_ns <= blk_poll_ns {
-                    // sweet spot
-                } else if block_ns > poll_max_ns {
-                    blk_poll_ns = 0;
-                } else if blk_poll_ns < poll_max_ns {
-                    // start at 4us like QEMU adjust_polling_time (was 0 * 2 = 0, so the idle
-                    // window never turned on)
-                    blk_poll_ns = if blk_poll_ns == 0 { 4_000 } else { (blk_poll_ns * 2).min(poll_max_ns) };
                 }
             }
         }
@@ -949,7 +912,11 @@ fn worker_main(
             // doubles on progress up to poll_max_ns, and resets to 0 when the iteration took
             // longer than poll_max_ns. Same model as the virtio-net worker.
             let iter_start = std::time::Instant::now();
-            if poll_max_ns > 0 && blk_poll_ns > 0 {
+            // Adaptive gate: only a genuinely deep queue (more than one IO in flight) pays for
+            // the busy-poll window; a qd1 guest is waiting on this single completion and the
+            // spin would just steal the vCPU's core.
+            let deep_poll = poll_max_ns > 0 && inflight.len() > 1;
+            if deep_poll && blk_poll_ns > 0 {
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_nanos(blk_poll_ns);
                 // QEMU poll mode (try_poll_mode -> run_poll_handlers -> run_poll_handlers_once):
@@ -986,7 +953,9 @@ fn worker_main(
                 }
             }
             // adjust_polling_time with block_ns = the whole iteration time.
-            if poll_max_ns > 0 {
+            if !deep_poll {
+                blk_poll_ns = 0;
+            } else {
                 let block_ns = iter_start.elapsed().as_nanos() as u64;
                 if block_ns <= blk_poll_ns {
                     // sweet spot: keep
