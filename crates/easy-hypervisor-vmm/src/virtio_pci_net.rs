@@ -899,14 +899,7 @@ impl PciDeviceInfo for VirtioPciNet {
         let mut w = crate::snapshot::W::new();
         w.bytes(&self.core.snapshot_bytes());
         w.u16(self.queue_select);
-        w.u16(self.msix.config_vector);
-        w.bool(self.msix.enable);
-        w.bool(self.msix.function_mask);
-        pc::write_msix(&mut w, &self.msix.table);
-        w.u32(self.msix.queue_vectors.len() as u32);
-        for v in &self.msix.queue_vectors { w.u16(*v); }
-        w.u32(self.msix.pending.len() as u32);
-        for (a, d) in &self.msix.pending { w.u64(*a); w.u32(*d); }
+        pc::write_msix_state(&mut w, &self.msix);
         w.bool(self.legacy_mode);
         w.bool(self.legacy_irq);
         w.bool(self.legacy_irq_asserted);
@@ -922,21 +915,9 @@ impl PciDeviceInfo for VirtioPciNet {
         let mut r = crate::snapshot::R::new(b);
         let Some(core) = r.bytes() else { return false; };
         if !self.core.restore_bytes(core) { return false; }
-        let (Some(qs), Some(mc), Some(me), Some(mfm)) = (r.u16(), r.u16(), r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix.table.clone();
-        if !pc::read_msix(&mut r, &mut table) { return false; }
-        let Some(nv) = r.u32() else { return false; };
-        if nv as usize != self.msix.queue_vectors.len() { return false; }
-        for v in self.msix.queue_vectors.iter_mut() {
-            let Some(x) = r.u16() else { return false; };
-            *v = x;
-        }
-        let Some(np) = r.u32() else { return false; };
-        let mut pmsi = Vec::with_capacity(np as usize);
-        for _ in 0..np {
-            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
-            pmsi.push((a, d));
-        }
+        let Some(qs) = r.u16() else { return false; };
+        let Some((mc, me, mfm, table, qvs, pmsi)) = pc::read_msix_state(&mut r, self.msix.table.len()) else { return false; };
+        if qvs.len() != self.msix.queue_vectors.len() { return false; }
         let (Some(lm), Some(li), Some(lia), Some(lisr)) = (r.bool(), r.bool(), r.bool(), r.u8()) else { return false; };
         let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
         let (Some(lqs), Some(nm)) = (r.u16(), r.bool()) else { return false; };
@@ -945,6 +926,7 @@ impl PciDeviceInfo for VirtioPciNet {
         self.msix.enable = me;
         self.msix.function_mask = mfm;
         self.msix.table = table;
+        self.msix.queue_vectors = qvs;
         self.msix.pending = pmsi;
         self.legacy_mode = lm;
         self.legacy_irq = li;

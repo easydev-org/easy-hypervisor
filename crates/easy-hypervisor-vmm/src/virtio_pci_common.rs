@@ -63,6 +63,39 @@ impl MsixEntry {
     }
 }
 
+/// Serialize the full MSI-X state of a modern virtio-pci function (QEMU vmstate `virtio-pci`):
+/// config vector, enable, function mask, table, per-queue vectors and pending MSIs. One helper
+/// for every shell (generic VirtioPci, net, blk, blk-legacy, gpu) so snapshot/restore is uniform.
+pub(crate) fn write_msix_state(w: &mut crate::snapshot::W, m: &MsixState) {
+    w.u16(m.config_vector);
+    w.bool(m.enable);
+    w.bool(m.function_mask);
+    write_msix(w, &m.table);
+    w.u32(m.queue_vectors.len() as u32);
+    for v in &m.queue_vectors { w.u16(*v); }
+    w.u32(m.pending.len() as u32);
+    for (a, d) in &m.pending { w.u64(*a); w.u32(*d); }
+}
+
+/// Read state written by [`write_msix_state`]. `table_len` is the destination table size.
+pub(crate) fn read_msix_state(
+    r: &mut crate::snapshot::R<'_>,
+    table_len: usize,
+) -> Option<(u16, bool, bool, Vec<MsixEntry>, Vec<u16>, Vec<(u64, u32)>)> {
+    let cv = r.u16()?;
+    let en = r.bool()?;
+    let fm = r.bool()?;
+    let mut table = vec![MsixEntry::default(); table_len];
+    if !read_msix(r, &mut table) { return None; }
+    let nv = r.u32()?;
+    let mut qv = Vec::with_capacity(nv as usize);
+    for _ in 0..nv { qv.push(r.u16()?); }
+    let np = r.u32()?;
+    let mut pmsi = Vec::with_capacity(np as usize);
+    for _ in 0..np { pmsi.push((r.u64()?, r.u32()?)); }
+    Some((cv, en, fm, table, qv, pmsi))
+}
+
 /// Serialize an MSI-X table for VM snapshots.
 pub(crate) fn write_msix(w: &mut crate::snapshot::W, t: &[MsixEntry]) {
     w.u32(t.len() as u32);
@@ -734,6 +767,26 @@ pub fn reset_common(msix: &mut MsixState) -> CommonReset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msix_state_snapshot_roundtrip() {
+        let mut m = MsixState::new(1, 0x84, 3, 2);
+        m.enable = true;
+        m.function_mask = true;
+        m.config_vector = 1;
+        m.queue_vectors = vec![2, 0xffff];
+        m.table[1] = MsixEntry { msg_addr_lo: 0xfee0_0000, msg_addr_hi: 0, msg_data: 0x41, vector_ctl: 0 };
+        m.pending.push((0xfee0_0000, 0x41));
+        let mut w = crate::snapshot::W::new();
+        write_msix_state(&mut w, &m);
+        let bytes = w.finished();
+        let mut r = crate::snapshot::R::new(&bytes);
+        let (cv, en, fm, table, qv, pmsi) = read_msix_state(&mut r, 3).unwrap();
+        assert_eq!((cv, en, fm), (1, true, true));
+        assert_eq!(table[1].msg_data, 0x41);
+        assert_eq!(qv, vec![2, 0xffff]);
+        assert_eq!(pmsi, vec![(0xfee0_0000, 0x41)]);
+    }
 
     #[test]
     fn common_image_places_fields_at_real_offsets() {
