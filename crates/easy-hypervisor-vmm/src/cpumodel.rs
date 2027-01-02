@@ -232,7 +232,10 @@ pub(crate) fn build_cpu_model(
     if feat.safe_cpu {
         ebx7 = 0;
     }
-    out.push(ent(0x7, 0, [0, ebx7, 0, 0], 1));
+    // EDX: security features (SPEC_CTRL / SSBD / MD_CLEAR ...), capability-ANDed with the host
+    // (KVM only lets the guest use these MSRs when the host CPU supports them) and the model mask.
+    let edx7 = h7[3] & spec.leaf7_edx_mask;
+    out.push(ent(0x7, 0, [0, ebx7, 0, edx7], 1));
 
     // ---- Leaf 0xA: no arch perfmon ------------------------------------------------------
     out.push(ent(0xa, 0, [0, 0, 0, 0], 0));
@@ -375,6 +378,12 @@ struct ModelSpec {
     leaf1_ecx_mask: u32,
     leaf1_edx_mask: u32,
     leaf7_ebx_mask: u32,
+    /// leaf 7 subleaf 0 EDX mask (security-relevant features: SPEC_CTRL bit 26, SSBD bit 31,
+    /// MD_CLEAR bit 10, ...). qemu exposes these via the model's `spec-ctrl` / `ssbd` / `md-clear`
+    /// properties (Skylake-Client-v4 -> spec-ctrl=on -> EDX bit 26), which makes Linux use IBRS
+    /// instead of Retpolines. Leaving EDX zero (the old behaviour) degraded the guest to
+    /// Retpolines / RETBleed-vulnerable, measured ~20% slower on qd1 block I/O.
+    leaf7_edx_mask: u32,
     xlevel: u32,
     ext1_ecx_mask: u32,
     ext1_edx_mask: u32,
@@ -415,6 +424,10 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             leaf1_ecx_mask: 0x7ffa_3203,
             leaf1_edx_mask: 0x078b_fbff,
             leaf7_ebx_mask: 0x001c_07a9,
+            // qemu -cpu Skylake-Client-v4 reports leaf7 EDX = 0x04000000 (SPEC_CTRL bit 26 only;
+            // measured with a guest cpuid probe under qemu 10.2). SSBD/MD_CLEAR are NOT set by
+            // that model (qemu props ssb-no=false, mds-no=false).
+            leaf7_edx_mask: 1 << 26,
             xlevel: 0x8000_0008,
             ext1_ecx_mask: 0x0000_0121,
             ext1_edx_mask: 0x2810_0800,
@@ -439,6 +452,8 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             // non-conforming baseline and software compiled for x86-64-v3 could take #UD on
             // INVPCID (glibc/kernel TLB shootdown paths) despite CPUID claiming v3.
             leaf7_ebx_mask: 0x0000_07e9,
+            // Haswell-class model: qemu's Haswell reports leaf7 EDX = 0.
+            leaf7_edx_mask: 0,
             xlevel: 0x8000_0008,
             ext1_ecx_mask: 0x0000_0021,
             ext1_edx_mask: 0x2810_0800,
@@ -455,6 +470,8 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             leaf1_ecx_mask: 0x76d8_320b,
             leaf1_edx_mask: 0x078b_fbff,
             leaf7_ebx_mask: 0x219c_00e9,
+            // qemu EPYC-Rome-v3 has leaf7 EDX = 0 (AMD uses 0x80000008 EBX/ECX MSRs instead).
+            leaf7_edx_mask: 0,
             xlevel: 0x8000_001e,
             ext1_ecx_mask: 0x00c0_03e5,
             ext1_edx_mask: 0x2810_0800,
@@ -471,6 +488,7 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             leaf1_ecx_mask: u32::MAX,
             leaf1_edx_mask: u32::MAX,
             leaf7_ebx_mask: u32::MAX,
+            leaf7_edx_mask: u32::MAX,
             xlevel: 0,
             ext1_ecx_mask: u32::MAX,
             ext1_edx_mask: u32::MAX,
@@ -808,13 +826,19 @@ mod tests {
 
     #[test]
     fn leaf7_controls_and_unknown_leaves_are_zeroed() {
-        // Host leaf 7 EAX=2 (Intel) or 1 (AMD) must not leak; ECX (LA57 bit 16) and EDX zeroed.
+        // Host leaf 7 EAX=2 (Intel) or 1 (AMD) must not leak; ECX (LA57 bit 16) zeroed. EDX
+        // carries only the model's security-feature mask (Skylake: SPEC_CTRL bit 26, matching
+        // qemu -cpu Skylake-Client-v4 leaf7 EDX=0x04000000, capability-ANDed with the host) so
+        // Linux can use IBRS like qemu; every other host bit stays clear.
+        let model_edx: u32 = 1 << 26;
         for host in [intel_host(), amd_host()] {
             let es = build(&host, CpuModel::SkylakeClientV4);
             let l7 = find(&es, 7, 0);
+            let host_edx = find(&host, 7, 0).edx;
             assert_eq!(l7.eax, 0, "leaf7 EAX zeroed");
             assert_eq!(l7.ecx, 0, "leaf7 ECX (no LA57) zeroed");
-            assert_eq!(l7.edx, 0, "leaf7 EDX zeroed");
+            assert_eq!(l7.edx, host_edx & model_edx, "leaf7 EDX = host & model security mask");
+            assert_eq!(l7.edx & !model_edx, 0, "no other leaf7 EDX bits leak");
             assert_eq!(l7.ebx & (1 << 4), 0, "no HLE");
             assert_eq!(l7.ebx & (1 << 11), 0, "no RTM");
             // Above the model bounds: absent entirely, not just zeroed.
