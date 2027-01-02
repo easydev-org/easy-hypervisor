@@ -31,6 +31,10 @@ on:
         description: "CPU model for both VMMs: skylake-client-v4 (default), epyc-rome-v3, x86-64-v3, host, or a comma-separated list to sweep several models"
         required: false
         default: ""
+      ch_compare:
+        description: "also run Cloud Hypervisor v55 on the same guest disk (block+rng only; CH has no user-net/GPU/snd/serial)"
+        required: false
+        default: "0"
   push:
     paths:
       - ".github/workflows/bench-vs-qemu.yml"
@@ -145,6 +149,49 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: run Cloud Hypervisor comparison (optional, same guest disk)
+        if: ${{ github.event.inputs.ch_compare == '1' }}
+        env:
+          EHYP_BIN: ${{ github.event.inputs.ehyp_bin || format('{0}/dist/ehyp', github.workspace) }}
+        run: |
+          set -euo pipefail
+          ROUNDS="${{ github.event.inputs.rounds || '3' }}"
+          # Cloud Hypervisor v55 static binary (same version as local comparison).
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/bench/ch-static" \
+            https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static
+          chmod +x "$RUNNER_TEMP/bench/ch-static"
+          "$RUNNER_TEMP/bench/ch-static" --version
+          # Cloud Hypervisor boots the guest kernel/initrd directly (no OVMF): extract the
+          # same bzImage + initrd from the disk's ESP (GPT partition 1 at 1 MiB). The python
+          # extractor scans for the gzip'd bench initrd (validated identical to mcopy output).
+          mkdir -p "$RUNNER_TEMP/bench/esp"
+          if command -v mcopy >/dev/null 2>&1; then
+            mcopy -o -i "$RUNNER_TEMP/bench/disk.raw@@1M" ::/boot/vmlinuz-linux-fileos "$RUNNER_TEMP/bench/esp/vmlinuz" 2>/dev/null || true
+            mcopy -o -i "$RUNNER_TEMP/bench/disk.raw@@1M" ::/boot/initrd.cpio.gz "$RUNNER_TEMP/bench/esp/initrd.cpio.gz" 2>/dev/null || true
+          fi
+          if [ ! -s "$RUNNER_TEMP/bench/esp/vmlinuz" ] || [ ! -s "$RUNNER_TEMP/bench/esp/initrd.cpio.gz" ]; then
+            python3 bench/ci/extract_esp.py "$RUNNER_TEMP/bench/disk.raw" "$RUNNER_TEMP/bench/esp"
+          fi
+          ls -la "$RUNNER_TEMP/bench/esp"
+          python3 -u bench/ci/bench_ch.py \
+            --disk "$RUNNER_TEMP/bench/disk.raw" \
+            --ehyp "$EHYP_BIN" \
+            --ch "$RUNNER_TEMP/bench/ch-static" \
+            --kernel "$RUNNER_TEMP/bench/esp/vmlinuz" \
+            --initramfs "$RUNNER_TEMP/bench/esp/initrd.cpio.gz" \
+            --rounds "$ROUNDS" \
+            --timeout 300 \
+            --work "$RUNNER_TEMP/bench/work-ch" \
+            --out "$RUNNER_TEMP/bench/summary-ch.json" | tee "$RUNNER_TEMP/bench/summary-ch.txt"
+          {
+            echo
+            echo "## ehyp vs QEMU vs Cloud Hypervisor v55 (same runner, same guest disk)"
+            echo
+            echo '```'
+            sed -n '/=== medians/,$p' "$RUNNER_TEMP/bench/summary-ch.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: upload benchmark results + serial logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -153,7 +200,11 @@ jobs:
           path: |
             ${{ runner.temp }}/bench/summary.txt
             ${{ runner.temp }}/bench/summary.json
+            ${{ runner.temp }}/bench/summary-ch.txt
+            ${{ runner.temp }}/bench/summary-ch.json
             ${{ runner.temp }}/bench/work/*/serial.log
             ${{ runner.temp }}/bench/work/*/run.log
+            ${{ runner.temp }}/bench/work-ch/*/serial.log
+            ${{ runner.temp }}/bench/work-ch/*/run.log
           if-no-files-found: ignore
           retention-days: 30

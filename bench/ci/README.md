@@ -30,3 +30,16 @@ The workflow exposes the same as a `cpu_model` dispatch input, e.g.
 `gh workflow run bench-vs-qemu.yml -f rounds=3 -f cpu_model=skylake-client-v4,epyc-rome-v3,x86-64-v3`.
 Each model gets its own `====` median table in the job summary (`cpu_model=<name>` header); with
 several models the summary.json is `{"models": [...]}`.
+
+## Cloud Hypervisor comparison (`ch_compare=1`)
+
+`bench/ci/bench_ch.py` runs the same interleaved rounds with **ehyp / QEMU / Cloud Hypervisor
+v55** on one runner and one guest disk. CH boots the guest kernel + initrd directly
+(`--kernel/--initramfs`), so the workflow extracts them from the disk's ESP
+(`bench/ci/extract_esp.py`, or mtools when present) and downloads the `cloud-hypervisor-static`
+v55.0 binary. CH has no in-process user/slirp NIC (its `--net` needs a TAP fd + CAP_NET_ADMIN,
+which hosted runners lack) and no in-process virtio-gpu/snd/input/serial ports, so only the blk
+(iobench) and rng metrics are comparable for CH — net/gpu/snd/serial show `n/a`.
+
+Trigger: `gh workflow run bench-vs-qemu.yml -R easydev-org/easy-hypervisor --ref feat/evio -f rounds=3 -f ch_compare=1`.
+Local: `python3 bench/ci/bench_ch.py --disk disk.raw --ehyp dist/ehyp --ch ch-static --kernel vmlinuz --initramfs initrd.cpio.gz --rounds 3`.
