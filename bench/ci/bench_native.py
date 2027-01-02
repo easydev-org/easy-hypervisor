@@ -75,8 +75,34 @@ def combined_ovmf(code_path, vars_path, out):
     return str(out)
 
 
-def ehyp_toml(work, disk, code, vars_, vport_console, vport_fileos, serial, cpu_model=None):
+# TAP netns helper: run a VMM inside a fresh user+net namespace (root in the userns => it can
+# create the TAP and attach it to a bridge, no host CAP_NET_ADMIN needed). The guest gets the
+# same eth0 over virtio-net in every VMM; the bridge has no DHCP server, but netbench/netrx only
+# use AF_PACKET TX/RX and bring eth0 up with ifconfig, so no IP configuration is needed.
+TAP_NAME = "bentap0"
+BRIDGE_NAME = "benbr0"
+
+
+def tap_wrapper_cmd(inner_cmd, tap=TAP_NAME, bridge=BRIDGE_NAME):
+    """sh -c script that sets up the TAP+bridge inside `unshare -Urn` and execs inner_cmd."""
+    quoted = " ".join("'" + c.replace("'", "'\\''") + "'" for c in inner_cmd)
+    script = (
+        f"set -e; ip link add {bridge} type bridge 2>/dev/null || true; "
+        f"ip tuntap add dev {tap} mode tap 2>/dev/null || true; "
+        f"ip link set {tap} master {bridge} 2>/dev/null || true; "
+        f"ip link set {tap} up 2>/dev/null || true; "
+        f"ip link set {bridge} up 2>/dev/null || true; "
+        f"ip link set lo up 2>/dev/null || true; "
+        f"exec {quoted}"
+    )
+    return ["unshare", "-Urn", "sh", "-c", script]
+
+
+def ehyp_toml(work, disk, code, vars_, vport_console, vport_fileos, serial, cpu_model=None, tap=None):
     cpu_line = f'\ncpu = "{cpu_model}"' if cpu_model else ""
+    net_extra = ""
+    if tap:
+        net_extra = f'\ntap = "{tap}"\nup = true'
     return f'''machine = "q35"{cpu_line}
 memory_mib = 2048
 vcpus = 1
@@ -101,7 +127,7 @@ tables = true
 allow_msi = true
 allow_intx_fallback = true
 [network]
-device = "virtio-net"
+device = "virtio-net"{net_extra}
 [virtio]
 evio_offer = true
 [virtio.rng]
@@ -130,14 +156,18 @@ backend = "file:{vport_fileos}"
 '''
 
 
-def qemu_cmd(qemu, work, disk, ovmf_combined, vport_console, vport_fileos, serial, cpu_model=None):
+def qemu_cmd(qemu, work, disk, ovmf_combined, vport_console, vport_fileos, serial, cpu_model=None, tap=None):
+    if tap:
+        net_args = ["-netdev", f"tap,id=n0,ifname={tap},script=no,downscript=no", "-device", "virtio-net-pci,netdev=n0"]
+    else:
+        net_args = ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0"]
     return [
         qemu, "-enable-kvm", "-cpu", qemu_cpu_for(cpu_model or "skylake-client-v4"), "-m", "2048", "-smp", "1",
         "-machine", "q35", "-bios", ovmf_combined,
         "-drive", f"file={disk},if=none,format=raw,id=hd0,aio=io_uring",
         "-object", "iothread,id=io0",
         "-device", "virtio-blk-pci,drive=hd0,bootindex=1,iothread=io0",
-        "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
+    ] + net_args + [
         "-device", "virtio-rng-pci", "-device", "virtio-balloon-pci",
         "-device", "virtio-gpu-pci,xres=1280,yres=800",
         "-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci",
@@ -210,13 +240,16 @@ def run_once(vmm, args, workroot, round_idx, extra_env=None):
     vp_f = work / "vport-fileos.log"
     log = open(work / "run.log", "wb")
     t0 = time.time()
+    tap = getattr(args, "tap", None)
     if vmm == "ehyp":
         shutil.copyfile(args.ovmf_vars, work / "vars.fd")
-        toml = ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial, args.cpu_model)
+        toml = ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial, args.cpu_model, tap)
         (work / "machine.toml").write_text(toml)
         cmd = [args.ehyp, "run", "--config", str(work / "machine.toml")]
     else:
-        cmd = qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial, args.cpu_model)
+        cmd = qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial, args.cpu_model, tap)
+    if tap:
+        cmd = tap_wrapper_cmd(cmd, tap)
     env = dict(os.environ)
     if vmm == "ehyp" and extra_env:
         env.update(extra_env)
@@ -297,6 +330,10 @@ def main():
                     help="CPU model for both VMMs: skylake-client-v4 | epyc-rome-v3 | x86-64-v3 | host, "
                          "or a comma-separated list to run several models in sequence "
                          "(default: skylake-client-v4, the ehyp default)")
+    ap.add_argument("--tap", action="store_true",
+                    help="run both VMMs with a TAP NIC inside a fresh user+net namespace "
+                         "(unshare -Urn; tap+bridge created there; QEMU -netdev tap, ehyp [network] tap/up); "
+                         "netbench/netrx only need AF_PACKET, no DHCP")
     ap.add_argument("--ehyp-env", action="append", default=[], metavar="K=V",
                     help="extra env for the ehyp run (diagnostics), repeatable")
     args = ap.parse_args()

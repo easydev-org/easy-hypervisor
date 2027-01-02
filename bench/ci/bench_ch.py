@@ -25,8 +25,8 @@ CH_METRICS = [
 ]
 
 
-def ch_cmd(ch, work, disk, kernel, initramfs, serial):
-    return [
+def ch_cmd(ch, work, disk, kernel, initramfs, serial, tap=None):
+    cmd = [
         ch,
         "--kernel", str(kernel),
         "--initramfs", str(initramfs),
@@ -39,6 +39,11 @@ def ch_cmd(ch, work, disk, kernel, initramfs, serial):
         "--console", "off",
         "--cmdline", "console=ttyS0",
     ]
+    if tap:
+        # Cloud Hypervisor has no user/slirp NIC; in TAP mode it attaches the same TAP the
+        # netns wrapper created (no --tap in CH: it opens the existing interface by name).
+        cmd += ["--net", f"tap={tap},mac=52:54:00:12:34:56"]
+    return cmd
 
 
 def run_once(vmm, args, workroot, round_idx):
@@ -54,15 +59,18 @@ def run_once(vmm, args, workroot, round_idx):
     vp_f = work / "vport-fileos.log"
     log = open(work / "run.log", "wb")
     t0 = time.time()
+    tap = getattr(args, "tap", None)
     if vmm == "ehyp":
         shutil.copyfile(args.ovmf_vars, work / "vars.fd")
-        toml = bn.ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial, args.cpu_model)
+        toml = bn.ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial, args.cpu_model, tap)
         (work / "machine.toml").write_text(toml)
         cmd = [args.ehyp, "run", "--config", str(work / "machine.toml")]
     elif vmm == "qemu":
-        cmd = bn.qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial, args.cpu_model)
+        cmd = bn.qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial, args.cpu_model, tap)
     else:
-        cmd = ch_cmd(args.ch, work, disk, args.kernel, args.initramfs, serial)
+        cmd = ch_cmd(args.ch, work, disk, args.kernel, args.initramfs, serial, tap)
+    if tap:
+        cmd = bn.tap_wrapper_cmd(cmd, tap)
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     deadline = time.time() + args.timeout
     while time.time() < deadline:
@@ -107,6 +115,8 @@ def main():
     ap.add_argument("--work", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--cpu-model", default=None)
+    ap.add_argument("--tap", action="store_true",
+                    help="attach a TAP NIC (inside unshare -Urn) to all three VMMs, including Cloud Hypervisor")
     args = ap.parse_args()
     code, vars_ = args.ovmf_code, args.ovmf_vars
     if not code or not vars_:
