@@ -614,12 +614,9 @@ impl PciDeviceInfo for VirtioPciNet {
         self.core.rx_pending.clear();
         self.core.irq_pending = false;
         self.core.deassert = false;
+        self.core.pending_notify = 0;
+        let _ = pc::reset_common(&mut self.msix);
         self.queue_select = 0;
-        self.msix.config_vector = 0xffff;
-        self.msix.enable = false;
-        self.msix.function_mask = false;
-        self.msix.reset();
-        self.msix.queue_vectors = vec![0xffff; nq];
         self.legacy_irq = false;
         self.legacy_irq_asserted = false;
         self.legacy_isr = 0;

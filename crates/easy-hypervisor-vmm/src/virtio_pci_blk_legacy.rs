@@ -674,8 +674,12 @@ impl VirtioPciBlkLegacy {
         self.config_generation = 0;
         self.queue = Queue { notify_off: 0, ..Default::default() };
         self.wce = true;
-        self.msix.reset();
-        self.msix.table = vec![MsixEntry::default(); MSIX_ENTRIES];
+        let r = pc::reset_common(&mut self.msix);
+        self.device_feature_select = r.device_feature_select;
+        self.guest_feature_select = r.driver_feature_select;
+        self.driver_features = r.driver_features;
+        self.device_status = r.device_status;
+        self.config_generation = r.config_generation;
         self.legacy_devfeat_read = 0;
         self.legacy_guestfeat_write = 0;
         self.legacy_guest_features = 0;

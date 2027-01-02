@@ -1199,8 +1199,13 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn reset(&mut self) {
         self.inner.reset();
-        self.device_status = 0;
-        self.driver_features = 0;
+        let r = pc::reset_common(&mut self.msix);
+        self.device_feature_select = r.device_feature_select;
+        self.driver_feature_select = r.driver_feature_select;
+        self.driver_features = r.driver_features;
+        self.device_status = r.device_status;
+        self.config_generation = r.config_generation;
+        self.queue_select = r.queue_select;
         self.irq_pending = false;
         self.deassert = false;
         self.intx_asserted = false;

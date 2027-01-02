@@ -338,8 +338,8 @@ impl PciDeviceInfo for VirtioPciGpu {
         self.core.tp = crate::virtio_mmio::Transport::new();
         self.core.irq_pending = false;
         self.core.deassert = false;
+        let _ = crate::virtio_pci_common::reset_common(&mut self.msix);
         self.queue_select = 0;
-        self.msix.reset();
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;

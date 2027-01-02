@@ -704,6 +704,33 @@ impl MsixState {
     }
 }
 
+/// Shared warm-reset (0xCF9 / machine reset) for a modern virtio-pci function: QEMU's
+/// `virtio_pci_reset` clears the common config (device status 0, feature selects, queue select),
+/// drops MSI-X state (enable, function mask, table, queue vectors, pending) and deasserts INTx.
+/// The device-specific part is left to the caller (queues/device state via `VirtioDevice::reset`).
+/// Returns the cleared common-config fields so each shell can write them back to its own struct.
+pub struct CommonReset {
+    pub device_feature_select: u32,
+    pub driver_feature_select: u32,
+    pub driver_features: u64,
+    pub device_status: u8,
+    pub config_generation: u8,
+    pub queue_select: u16,
+}
+
+pub fn reset_common(msix: &mut MsixState) -> CommonReset {
+    msix.config_vector = 0xffff;
+    msix.reset();
+    CommonReset {
+        device_feature_select: 0,
+        driver_feature_select: 0,
+        driver_features: 0,
+        device_status: 0,
+        config_generation: 0,
+        queue_select: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

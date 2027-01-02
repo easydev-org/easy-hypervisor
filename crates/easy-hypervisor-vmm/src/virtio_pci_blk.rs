@@ -1220,8 +1220,13 @@ impl VirtioPciBlk {
         self.config_generation = 0;
         for q in self.queues.iter_mut() { *q = Queue::default(); }
         self.wce = true;
-        self.msix.reset();
-        self.msix.table = vec![MsixEntry::default(); MSIX_ENTRIES];
+        let r = pc::reset_common(&mut self.msix);
+        self.device_feature_select = r.device_feature_select;
+        self.guest_feature_select = r.driver_feature_select;
+        self.driver_features = r.driver_features;
+        self.device_status = r.device_status;
+        self.config_generation = r.config_generation;
+        self.queue_select = r.queue_select;
         for w in self.workers.iter().flatten() {
             w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
         }
