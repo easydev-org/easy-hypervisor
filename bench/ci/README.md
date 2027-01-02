@@ -14,3 +14,19 @@ raw: ESP with the Linux 7.3.9 bzImage + native-bench initrd + ext4 rootfs).
 
 Run manually: `gh workflow run bench-vs-qemu.yml -R easydev-org/easy-hypervisor --ref feat/evio -f rounds=3`.
 Local run: `python3 bench/ci/bench_native.py --disk disk.raw --ehyp dist/ehyp --rounds 3`.
+
+## CPU model sweep (`--cpu-model`)
+
+`bench_native.py --cpu-model <model[,model,...]>` applies the same CPU model to both VMMs:
+
+| ehyp `cpu` (config) | QEMU `-cpu` |
+|---|---|
+| `skylake-client-v4` (default) | `Skylake-Client-v4` |
+| `epyc-rome-v3` | `EPYC-Rome-v3` |
+| `x86-64-v3` | `Haswell-noTSX` |
+| `host` | `host` |
+
+The workflow exposes the same as a `cpu_model` dispatch input, e.g.
+`gh workflow run bench-vs-qemu.yml -f rounds=3 -f cpu_model=skylake-client-v4,epyc-rome-v3,x86-64-v3`.
+Each model gets its own `====` median table in the job summary (`cpu_model=<name>` header); with
+several models the summary.json is `{"models": [...]}`.
