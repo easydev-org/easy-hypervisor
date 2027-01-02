@@ -565,14 +565,9 @@ impl PciDeviceInfo for VirtioPciGpu {
         w.bytes(&self.core.snapshot_bytes());
         w.u16(self.queue_select);
         w.u32(self.gsi);
-        pc::write_msix(&mut w, &self.msix.table);
-        w.bool(self.msix.enable);
-        w.bool(self.msix.function_mask);
-        for v in &self.msix.queue_vectors { w.u16(*v); }
-        match self.msix.pending.first().copied() {
-            Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
-            None => w.u8(0),
-        }
+        // Shared MSI-X snapshot state (virtio_pci_common::write_msix_state), same helper as the
+        // generic VirtioPci and virtio-net shells.
+        pc::write_msix_state(&mut w, &self.msix);
         w.bool(self.vga_compat);
         // vga-compat state (unified device): DISPI + legacy VGA registers.
         self.dispi.snapshot_into(&mut w);
@@ -585,16 +580,52 @@ impl PciDeviceInfo for VirtioPciGpu {
         if !self.core.restore_bytes(core) { return false; }
         let Some(qs) = r.u16() else { return false; };
         let Some(gsi) = r.u32() else { return false; };
-        let mut table = self.msix.table.clone();
-        if !pc::read_msix(&mut r, &mut table) { return false; }
-        let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
-        let (Some(v0), Some(v1)) = (r.u16(), r.u16()) else { return false; };
-        let Some(ph) = r.u8() else { return false; };
-        let pending_msi = if ph != 0 {
-            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
-            vec![(a, d)]
-        } else { Vec::new() };
-        let Some(vc) = r.bool() else { return false; };
+        // Try the shared MSI-X state format first; if it does not parse (legacy EESNAP06 blob
+        // that wrote the table first without a config vector / vector count), re-parse the
+        // legacy layout from the same offset.
+        let msix_pos = r.1;
+        let parsed = pc::read_msix_state(&mut r, self.msix.table.len())
+            .filter(|(_, _, _, _, qv, _)| qv.len() == self.msix.queue_vectors.len());
+        let (mc, me, mfm, table, qvs, pending_msi, vc) = match parsed {
+            Some((mc, me, mfm, table, qv, pmsi)) => {
+                let Some(vc) = r.bool() else { return false; };
+                (mc, me, mfm, table, qv, pmsi, vc)
+            }
+            None => {
+                let mut r = crate::snapshot::R::new(&b[msix_pos..]);
+                let mut table = self.msix.table.clone();
+                if !pc::read_msix(&mut r, &mut table) { return false; }
+                let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
+                let (Some(v0), Some(v1)) = (r.u16(), r.u16()) else { return false; };
+                let Some(ph) = r.u8() else { return false; };
+                let pmsi = if ph != 0 {
+                    let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+                    vec![(a, d)]
+                } else { Vec::new() };
+                let Some(vc) = r.bool() else { return false; };
+                // Legacy restore: also parse the trailing VGA state from this reader.
+                let mut dispi = self.dispi.clone();
+                let mut regs = self.regs.clone();
+                if let Some(d) = crate::vga::BochsDispi::restore_from(&mut r) {
+                    dispi = d;
+                    match crate::vga::VgaRegs::restore_from(&mut r) {
+                        Some(g) => regs = g,
+                        None => return false,
+                    }
+                }
+                self.dispi = dispi;
+                self.regs = regs;
+                self.queue_select = qs;
+                self.gsi = gsi;
+                self.msix.table = table;
+                self.msix.enable = me;
+                self.msix.function_mask = mfm;
+                self.msix.queue_vectors = vec![v0, v1];
+                self.msix.pending = pmsi;
+                self.vga_compat = vc;
+                return true;
+            }
+        };
         // Optional trailing vga-compat state (kept optional so older EESNAP06 device blobs restore).
         let mut dispi = self.dispi.clone();
         let mut regs = self.regs.clone();
@@ -609,10 +640,11 @@ impl PciDeviceInfo for VirtioPciGpu {
         self.regs = regs;
         self.queue_select = qs;
         self.gsi = gsi;
+        self.msix.config_vector = mc;
         self.msix.table = table;
         self.msix.enable = me;
         self.msix.function_mask = mfm;
-        self.msix.queue_vectors = vec![v0, v1];
+        self.msix.queue_vectors = qvs;
         self.msix.pending = pending_msi;
         self.vga_compat = vc;
         true
