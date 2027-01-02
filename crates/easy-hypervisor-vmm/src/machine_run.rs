@@ -1313,11 +1313,11 @@ impl MicroVm {
             d.net_ioeventfds = net_efds;
         }
         // = PCI VIRTIO-NET I/OEVENTFD WORKER (q35 virtio-net-pci TX/control queues) ===============
-        // The PCI net device exposes one kick eventfd per TX/control queue; the machine registers
-        // them lazily as KVM ioeventfds (pci_ioevent_specs -> register_vhost_ioevents once the
-        // guest programs the BAR). Here we start one worker thread per kick fd that waits on the
-        // eventfd and services the queue (TX/control) off the vCPU thread, then raises the
-        // completion MSI through the run loop's drain_pci_msi path.
+        // QEMU iothread model: ONE event-loop thread for all virtio-net queues of the device
+        // (TX + control), instead of one thread per queue. The guest's queue notifies arrive as
+        // KVM ioeventfds (registered lazily by register_vhost_ioevents once the BAR is
+        // programmed); this thread polls all kick eventfds, services each ready queue and raises
+        // the completion interrupt (direct irqfd / MSI-X) through the device's own notify path.
         #[cfg(unix)] {
             let todo: Vec<(u32, crate::RawFd)> = {
                 let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
@@ -1333,32 +1333,27 @@ impl MicroVm {
                 }
                 out
             };
+            let mut owned: Vec<(u32, crate::RawFd)> = Vec::new();
             for (q, fd) in todo {
                 let dup = unsafe { libc::dup(fd) };
                 if dup < 0 {
                     continue;
                 }
-                // Non-blocking: the worker uses poll() then drains all accumulated kicks.
+                // Non-blocking: the worker polls then drains all accumulated kicks.
                 unsafe {
                     let fl = libc::fcntl(dup, libc::F_GETFL);
                     if fl >= 0 { libc::fcntl(dup, libc::F_SETFL, fl | libc::O_NONBLOCK); }
                 }
+                owned.push((q, dup));
+            }
+            if !owned.is_empty() {
                 let devs = self.devices.clone();
                 let ctx = self.ctx.clone();
                 std::thread::Builder::new()
-                    .name(format!("ehyp-netpci-{q}"))
+                    .name("ehyp-netpci".into())
                     .spawn(move || {
-                        // Eventfd kick loop with a short busy-poll after each kick: a burst of
-                        // packets (each AF_PACKET send is one TX kick) is then drained without a
-                        // futex sleep/wake per packet; when the queue goes quiet we fall back to a
-                        // blocking read. This is the same "poll then sleep" pattern used by
-                        // io_uring/vhost workers.
                         let mut buf = [0u8; 8];
-                        let fd = dup;
-                        // Optional CPU pinning for the net worker (EHYP_NET_PIN=<cpu>): with the
-                        // busy-poll (EHYP_NET_SPIN_US) the worker competes with the vCPU for a
-                        // core; pinning it to a different core lets the spin run without stealing
-                        // vCPU time. Off by default.
+                        // Optional CPU pinning for the net worker (EHYP_NET_PIN=<cpu>).
                         if let Some(cpu) = crate::envcfg::get("EHYP_NET_PIN")
                             .and_then(|v| v.parse::<usize>().ok())
                         {
@@ -1379,162 +1374,121 @@ impl MicroVm {
                         let timing = crate::envcfg::flag("EHYP_NET_TIMING");
                         let mut tt = [0u64; 5]; // kicks, wait_ns, lock_ns, svc_ns, drain_ns
                         let mut t_last = std::time::Instant::now();
-                        // Set when the busy-poll below already consumed a kick from the eventfd;
-                        // the next iteration must service it without polling again.
-                        let mut kick_ready = false;
+                        let mut fds: Vec<libc::pollfd> = owned
+                            .iter()
+                            .map(|(_, fd)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 })
+                            .collect();
+                        let mut ready: Vec<bool> = vec![false; owned.len()];
                         const POLL_MAX_NS: u64 = 32_768;
+                        // EHYP_NET_POLL_MAX_NS overrides the cap; 0 disables the adaptive
+                        // busy-poll (default 32768 = QEMU IOTHREAD_POLL_MAX_NS).
                         let poll_max_ns = crate::envcfg::get("EHYP_NET_POLL_MAX_NS")
                             .and_then(|v| v.parse::<u64>().ok())
                             .unwrap_or(POLL_MAX_NS);
                         let mut poll_ns: u64 = 0;
                         loop {
-                            // Wait for the kick eventfd, then drain every accumulated kick with a
-                            // non-blocking read loop before servicing ONCE. The eventfd counter
-                            // accumulates (one per guest queue notify), so a burst collapses into
-                            // one process_tx pass (which drains the whole avail ring) instead of
-                            // one lock + pass per kick.
-                            let mut n: isize;
-                            if kick_ready {
-                                kick_ready = false;
-                                n = 1; // already drained the eventfd in the busy-poll
-                            } else {
-                                // QEMU iothread adaptive polling (util/aio-posix.c
-                                // adjust_polling_time; iothread.c IOTHREAD_POLL_MAX_NS_DEFAULT
-                                // = 32768): poll for up to poll_ns (start 4us, double on
-                                // progress, cap poll_max_ns, reset to 0 when a blocking wait
-                                // exceeded poll_max_ns). QEMU iothreads run this by default,
-                                // which is why qemu's net TX reaches ~1.5M pps on an idle
-                                // runner while ehyp's worker slept in poll(-1) between frames.
-                                // QEMU aio_poll iteration accounting: `iter_start` is taken at
-                                // the top of the iteration (like ctx->start in aio_poll); block_ns
-                                // is the whole iteration time and drives adjust_polling_time.
-                                let iter_start = std::time::Instant::now();
-                                let mut polled = false;
-                                if poll_max_ns > 0 && poll_ns > 0 {
-                                    // QEMU parity (virtio_queue_host_notifier_aio_poll):
-                                    // while polling, check the guest TX avail ring directly
-                                    // (`vq->vring.desc && !virtio_queue_empty(vq)`) instead of
-                                    // reading the kick eventfd. The device publishes the TX
-                                    // ring GPA and its next_avail in NET_TX_POLL; a guest avail
-                                    // index different from next_avail means there is work.
-                                    let deadline = std::time::Instant::now()
-                                        + std::time::Duration::from_nanos(poll_ns);
-                                    let mem = ctx.memory.clone();
-                                    loop {
-                                        let v = crate::virtio_pci_net::NET_TX_POLL
-                                            .load(std::sync::atomic::Ordering::Acquire);
-                                        if v != 0 {
-                                            let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
-                                            let next_avail = (v & 0xFFFF) as u16;
-                                            let mut b = [0u8; 2];
-                                            if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok() {
-                                                let idx = u16::from_le_bytes(b);
-                                                if idx != next_avail { kick_ready = true; break; }
+                            let mut any_ready = false;
+                            let iter_start = std::time::Instant::now();
+                            // QEMU iothread adaptive polling (util/aio-posix.c
+                            // adjust_polling_time; iothread.c IOTHREAD_POLL_MAX_NS_DEFAULT):
+                            // while polling, check the guest TX avail ring directly
+                            // (virtio_queue_host_notifier_aio_poll) instead of waiting on the
+                            // eventfd; the device publishes the TX ring GPA and next_avail in
+                            // NET_TX_POLL (queue 1).
+                            if poll_max_ns > 0 && poll_ns > 0 {
+                                let deadline = iter_start + std::time::Duration::from_nanos(poll_ns);
+                                let mem = ctx.memory.clone();
+                                loop {
+                                    let v = crate::virtio_pci_net::NET_TX_POLL
+                                        .load(std::sync::atomic::Ordering::Acquire);
+                                    if v != 0 {
+                                        let avail = ((v >> 16) & 0xFFFF_FFFF_FFFF) as u64;
+                                        let next_avail = (v & 0xFFFF) as u16;
+                                        let mut b = [0u8; 2];
+                                        if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
+                                            && u16::from_le_bytes(b) != next_avail
+                                        {
+                                            if let Some(i) = owned.iter().position(|(q, _)| *q == 1) {
+                                                ready[i] = true;
+                                                any_ready = true;
                                             }
+                                            break;
                                         }
-                                        if std::time::Instant::now() >= deadline { break; }
-                                        std::hint::spin_loop();
                                     }
-                                    polled = kick_ready;
-                                    if kick_ready {
-                                        // drain the eventfd so the next blocking poll does not
-                                        // spin on a stale kick
-                                        let mut b = [0u8; 8];
-                                        unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
+                                    if std::time::Instant::now() >= deadline { break; }
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            if !any_ready {
+                                // Blocking wait for any queue kick (eventfd).
+                                let pr = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                                if pr < 0 {
+                                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                                    break;
+                                }
+                                for (i, pfd) in fds.iter().enumerate() {
+                                    if pfd.revents & libc::POLLIN != 0 {
+                                        ready[i] = true;
+                                        any_ready = true;
                                     }
                                 }
-                                if kick_ready {
-                                    kick_ready = false;
-                                    n = 1;
-                                    // QEMU adjust_polling_time: progress in poll mode -> grow
-                                    // the window (4us -> *2 -> max) if block_ns <= max.
-                                    if poll_max_ns > 0 {
-                                        let block_ns = iter_start.elapsed().as_nanos() as u64;
-                                        if block_ns <= poll_ns {
-                                            // sweet spot: keep
-                                        } else if block_ns > poll_max_ns {
-                                            poll_ns = 0;
-                                        } else if poll_ns < poll_max_ns {
-                                            poll_ns = if poll_ns == 0 { 4_000 } else { (poll_ns * 2).min(poll_max_ns) };
-                                        }
-                                    }
-                                } else {
-                                    // With TX-irq coalescing enabled the worker also polls with a
-                                    // short timeout so a deferred completion interrupt fires for
-                                    // an idle guest (the queue drained and no further kick).
-                                    let coalesce_us = crate::envcfg::get("EHYP_NET_COALESCE_US")
-                                        .and_then(|v| v.parse::<u64>().ok())
-                                        .unwrap_or(0);
-                                    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                                    let poll_ms: i32 = if coalesce_us > 0 {
-                                        ((coalesce_us + 999) / 1000).max(1) as i32
-                                    } else {
-                                        -1
-                                    };
-                                    let t_blk0 = std::time::Instant::now();
-                                    let pr = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-                                    let block_ns = t_blk0.elapsed().as_nanos() as u64;
-                                    if pr < 0 {
-                                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                        break;
-                                    }
-                                    if pr == 0 {
-                                        if coalesce_us > 0 {
-                                            let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                                            if let Some(br) = d.pci.as_mut() {
-                                                for slot in br.slots.iter_mut() {
-                                                    let id = slot.dev_obj.device_id();
-                                                    if id != 0x1041 && id != 0x1000 { continue; }
-                                                    slot.dev_obj.flush_due_tx_irq();
-                                                    break;
-                                                }
-                                            }
-                                            d.drain_pci_msi(&ctx);
-                                        }
-                                        continue;
-                                    }
-                                    n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
-                                    if n < 0 {
-                                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
-                                        break;
-                                    }
+                                if poll_max_ns > 0 {
                                     // QEMU adjust_polling_time after a blocking wait: block_ns is
-                                    // the whole iteration (poll window + wait). Shrink to 0 when
-                                    // it exceeded poll_max_ns, grow when there is room, keep the
-                                    // sweet spot when block_ns <= poll_ns.
-                                    if poll_max_ns > 0 {
-                                        let block_ns = iter_start.elapsed().as_nanos() as u64;
-                                        if block_ns <= poll_ns {
-                                            // sweet spot
-                                        } else if block_ns > poll_max_ns {
-                                            poll_ns = 0;
-                                        } else if poll_ns < poll_max_ns {
-                                            poll_ns = if poll_ns == 0 { 4_000 } else { (poll_ns * 2).min(poll_max_ns) };
-                                        }
+                                    // the whole iteration time.
+                                    let block_ns = iter_start.elapsed().as_nanos() as u64;
+                                    if block_ns <= poll_ns {
+                                        // sweet spot
+                                    } else if block_ns > poll_max_ns {
+                                        poll_ns = 0;
+                                    } else if poll_ns < poll_max_ns {
+                                        poll_ns = if poll_ns == 0 { 4_000 } else { (poll_ns * 2).min(poll_max_ns) };
                                     }
-                                    let _ = block_ns;
+                                }
+                            } else if poll_max_ns > 0 {
+                                let block_ns = iter_start.elapsed().as_nanos() as u64;
+                                if block_ns <= poll_ns {
+                                    // sweet spot
+                                } else if block_ns > poll_max_ns {
+                                    poll_ns = 0;
+                                } else if poll_ns < poll_max_ns {
+                                    poll_ns = (poll_ns * 2).min(poll_max_ns);
+                                }
+                            }
+                            // Drain every ready kick eventfd (the counter accumulates one per
+                            // guest notify, so a burst collapses into one pass per queue).
+                            for i in 0..owned.len() {
+                                if ready[i] {
+                                    let fd = owned[i].1;
+                                    loop {
+                                        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                                        if n <= 0 { break; }
+                                    }
                                 }
                             }
                             let t_wake = std::time::Instant::now();
                             if timing {
                                 tt[1] += t_wake.duration_since(t_last).as_nanos() as u64;
                             }
-                            while n > 0 {
-                                n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
-                            }
+                            // Service each queue that was ready (QEMU: the iothread dispatches
+                            // each virtqueue notifier and completion handler in one event loop).
                             let t_lock0 = std::time::Instant::now();
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
                             let t_lock1 = std::time::Instant::now();
                             let mem = ctx.memory.clone();
-                            if let Some(br) = d.pci.as_mut() {
-                                for slot in br.slots.iter_mut() {
-                                    let id = slot.dev_obj.device_id();
-                                    if id != 0x1041 && id != 0x1000 {
-                                        continue;
+                            for i in 0..owned.len() {
+                                if !ready[i] { continue; }
+                                ready[i] = false;
+                                let q = owned[i].0;
+                                if let Some(br) = d.pci.as_mut() {
+                                    for slot in br.slots.iter_mut() {
+                                        let id = slot.dev_obj.device_id();
+                                        if id != 0x1041 && id != 0x1000 {
+                                            continue;
+                                        }
+                                        let view = crate::virtio_iommu::DmaView::Plain(mem.as_ref());
+                                        slot.dev_obj.service_kick(q, &view);
+                                        break;
                                     }
-                                    let view = crate::virtio_iommu::DmaView::Plain(mem.as_ref());
-                                    slot.dev_obj.service_kick(q, &view);
-                                    break;
                                 }
                             }
                             let t_svc = std::time::Instant::now();
@@ -1553,45 +1507,7 @@ impl MicroVm {
                                 }
                             }
                             drop(d);
-                            // ADAPTIVE BUSY-POLL (qemu iothread-style): the guest's per-frame
-                            // send->completion->next-kick round trip wakes this worker once per
-                            // frame. Under nested KVM that wake (eventfd + futex + vCPU kick)
-                            // costs ~10+ us, which is the whole net TX gap in CI (ehyp 150-900k
-                            // vs qemu 1.5M pps; qemu's iothread spins while the queue is busy).
-                            // Stay hot for a short window after each kick: poll(fd, 0) then
-                            // poll(fd, SPIN_US) for a few rounds; if the queue stays quiet,
-                            // fall back to the blocking poll(-1) above. The window is
-                            // bounded so an idle NIC still sleeps (no 100% CPU spin).
-                            // Default OFF: measured locally net TX 510k -> 193k with the
-                            // busy-poll (it competes with the vCPU core and, with the drained
-                            // flush, raises one IRQ per frame). Kept as an env knob to test in
-                            // nested-KVM CI where wake latency dominates.
-                            let spin_us = crate::envcfg::get("EHYP_NET_SPIN_US")
-                                .and_then(|v| v.parse::<u64>().ok())
-                                .unwrap_or(0);
-                            if spin_us > 0 {
-                                // True busy-poll: non-blocking read() until the next kick or the
-                                // window expires. (poll(fd, timeout>0) would sleep in the kernel
-                                // and pay the same wake latency we are trying to avoid.)
-                                let deadline = std::time::Instant::now()
-                                    + std::time::Duration::from_micros(spin_us);
-                                loop {
-                                    let n = unsafe {
-                                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8)
-                                    };
-                                    if n > 0 { kick_ready = true; break; }
-                                    if n < 0 {
-                                        let e = std::io::Error::last_os_error();
-                                        if e.kind() != std::io::ErrorKind::WouldBlock
-                                            && e.kind() != std::io::ErrorKind::Interrupted
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    if std::time::Instant::now() >= deadline { break; }
-                                    std::hint::spin_loop();
-                                }
-                            }
+                            let _ = &owned;
                         }
                     })
                     .ok();
