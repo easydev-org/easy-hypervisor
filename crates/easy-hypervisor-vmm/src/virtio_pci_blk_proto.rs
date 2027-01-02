@@ -49,15 +49,16 @@ pub(crate) struct Desc {
 pub(crate) fn device_features(sel: u32, num_queues: u16, iommu: bool, packed: bool) -> u32 {
     match sel {
         0 => {
-            (1u32 << BLK_F_SEG_MAX)
+            // QEMU DEFINE_VIRTIO_COMMON_FEATURES (NOTIFY_ON_EMPTY 24, ANY_LAYOUT 27,
+            // RING_INDIRECT_DESC 28, RING_EVENT_IDX 29) + the QEMU virtio-blk default set.
+            crate::virtio_core::common_features_word0()
+                | (1u32 << BLK_F_SEG_MAX)
                 | (1u32 << BLK_F_GEOMETRY)
                 | (1u32 << BLK_F_BLK_SIZE)
                 | (1u32 << BLK_F_FLUSH)
                 | (1u32 << BLK_F_TOPOLOGY)
-                | (1u32 << VIRTIO_F_INDIRECT_DESC)
                 | (1u32 << BLK_F_DISCARD)
                 | (1u32 << BLK_F_CONFIG_WCE)
-                | (1u32 << 29) // VIRTIO_F_EVENT_IDX: driver sets used_event so completions batch
                 | if num_queues > 1 { 1u32 << 12 } else { 0 } // VIRTIO_BLK_F_MQ
         }
         1 => {

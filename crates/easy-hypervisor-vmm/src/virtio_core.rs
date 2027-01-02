@@ -999,10 +999,12 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         self.msix.take_pending()
     }
     fn ioevent_specs(&self) -> Vec<(u8, u64, u32, RawFd)> {
+        // QEMU virtio_pci_start_ioeventfd: one ioeventfd per queue at the queue's notify
+        // register (notify_off_multiplier = 4), datamatch = queue index.
         self.inner
             .kick_fds()
             .into_iter()
-            .map(|(q, fd)| (0u8, NOTIFY_OFF + q as u64, q, fd))
+            .map(|(q, fd)| (0u8, pc::notify_off_for_queue(q), q, fd))
             .collect()
     }
     fn completion_watch_fds(

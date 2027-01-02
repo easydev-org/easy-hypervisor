@@ -17,6 +17,16 @@
 /// The modern-PCI virtio window offsets within the memory BAR.
 pub const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
 pub const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
+/// notify_off_multiplier advertised in the NOTIFY_CFG capability (QEMU's modern virtio-pci uses 4).
+pub const NOTIFY_OFF_MULTIPLIER: u64 = 4;
+
+/// Offset within the modern BAR of queue `q`'s notify register: `NOTIFY_OFF + q * multiplier`
+/// (virtio 1.2 §4.1.4.4; the value written is the queue index). Every transport computes its
+/// KVM ioeventfd address with this one helper so the registered address always matches the
+/// capability the guest programs.
+pub fn notify_off_for_queue(q: u32) -> u64 {
+    NOTIFY_OFF + q as u64 * NOTIFY_OFF_MULTIPLIER
+}
 pub const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
 pub const DEVICE_CFG_OFF: u64 = 0x3000; // device-specific config space
 

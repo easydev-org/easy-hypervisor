@@ -541,14 +541,14 @@ impl PciDeviceInfo for VirtioPciBlk {
         let mut out = Vec::new();
         for (qi, w) in self.workers.iter().enumerate() {
             if let Some(fd) = w.as_ref().and_then(|w| w.kick_fd()) {
-                out.push((bar, pc::NOTIFY_OFF + (qi as u64) * 4, qi as u32, fd));
+                out.push((bar, pc::notify_off_for_queue(qi as u32), qi as u32, fd));
             }
         }
         #[cfg(unix)]
         if out.is_empty() {
             if let Some(p) = self.blk_proc.as_ref() {
                 if let Some(fd) = p.kick_fd() {
-                    out.push((bar, pc::NOTIFY_OFF, 0u32, fd));
+                    out.push((bar, pc::notify_off_for_queue(0), 0u32, fd));
                 }
             }
         }

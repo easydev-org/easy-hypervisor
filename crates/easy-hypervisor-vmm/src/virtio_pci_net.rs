@@ -822,7 +822,7 @@ impl PciDeviceInfo for VirtioPciNet {
             let bar = self.modern_bar_index();
             self.kick_fds
                 .iter()
-                .map(|(q, e)| (bar, pc::NOTIFY_OFF + (*q as u64) * 4, *q, e.as_raw_fd()))
+                .map(|(q, e)| (bar, pc::notify_off_for_queue(*q), *q, e.as_raw_fd()))
                 .collect()
         }
         #[cfg(not(unix))]

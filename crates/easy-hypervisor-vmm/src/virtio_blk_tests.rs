@@ -105,12 +105,14 @@ mod tests {
         );
         assert_ne!(f & (1 << BLK_F_DISCARD), 0, "DISCARD offered");
         assert_ne!(f & (1 << BLK_F_CONFIG_WCE), 0, "CONFIG_WCE offered");
-        let expect = (1u32 << BLK_F_SEG_MAX)
+        // QEMU DEFINE_VIRTIO_COMMON_FEATURES (NOTIFY_ON_EMPTY 24, ANY_LAYOUT 27,
+        // RING_INDIRECT_DESC 28, RING_EVENT_IDX 29) + the device-specific set.
+        let expect = crate::virtio_core::common_features_word0()
+            | (1u32 << BLK_F_SEG_MAX)
             | (1u32 << BLK_F_GEOMETRY)
             | (1u32 << BLK_F_BLK_SIZE)
             | (1u32 << BLK_F_FLUSH)
             | (1u32 << BLK_F_TOPOLOGY)
-            | (1u32 << VIRTIO_F_INDIRECT_DESC)
             | (1u32 << BLK_F_DISCARD)
             | (1u32 << BLK_F_CONFIG_WCE);
         assert_eq!(f, expect, "exact feature word 0");

@@ -938,7 +938,9 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
     fn device_id(&self) -> u32 { DEVICE_ID_BLOCK }
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
-            0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE) | if self.num_queues > 1 { 1u32 << 12 } else { 0 },
+            0 => crate::virtio_core::common_features_word0()
+                | (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE)
+                | if self.num_queues > 1 { 1u32 << 12 } else { 0 },
             1 => 1 | if crate::virtio_core::packed_offer() { 1 << 2 } else { 0 }, // VERSION_1 (+PACKED if EHYP_PACKED)
             _ => 0,
         }

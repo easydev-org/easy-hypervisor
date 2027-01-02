@@ -2501,8 +2501,8 @@ mod tests {
         assert_eq!(specs.len(), 3);
         use crate::virtio_pci_common::NOTIFY_OFF;
         assert_eq!((specs[0].0, specs[0].1, specs[0].2), (0, NOTIFY_OFF, 0));
-        assert_eq!((specs[1].0, specs[1].1, specs[1].2), (0, NOTIFY_OFF + 1, 1));
-        assert_eq!((specs[2].0, specs[2].1, specs[2].2), (0, NOTIFY_OFF + 2, 2));
+        assert_eq!((specs[1].0, specs[1].1, specs[1].2), (0, NOTIFY_OFF + 4, 1));
+        assert_eq!((specs[2].0, specs[2].1, specs[2].2), (0, NOTIFY_OFF + 8, 2));
         assert_eq!(p.completion_watch_fds().len(), 3);
     }
 
