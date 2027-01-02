@@ -967,10 +967,12 @@ impl Ring {
         }
         let qsize = self.qsize() as u64;
         let avail_ev = self.used + USED_RING_HEADER_SIZE + qsize * USED_ELEMENT_SIZE;
-        // Publish avail_event = next_avail: vring_need_event(next_avail, next_avail+1, next_avail)
-        // is true, so the driver kicks when it adds the next buffer. (Publishing a larger
-        // next_avail + K suppressed kicks until the ring filled and deadlocked the TX queue.)
-        let ev = self.next_avail;
+        // QEMU vring_set_avail_event(vq, vring_avail_idx(vq)): publish the DRIVER's current
+        // avail.idx (read from the ring), NOT the device's consumed cursor. When a pass consumes
+        // only part of the posted buffers (e.g. virtio-snd completes one period per pass), the
+        // driver's vring_need_event(avail_event, new, old) would be false for every subsequent
+        // kick if avail_event lagged behind the driver's idx (snd SNDFAIR stalled to 59s).
+        let ev = read_u16(mem, self.avail + 2).unwrap_or(self.next_avail);
         let _ = mem.write_bytes(avail_ev, &ev.to_le_bytes());
     }
 

@@ -445,6 +445,7 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
             self.tp.interrupt_status |= 2;
             self.irq_pending = true;
         }
+        let before: Vec<u16> = self.inner.queues().iter().map(|q| q.indices().1).collect();
         if self.inner.poll(mem) {
             let df = self.tp.driver_features;
             match self.inner.poll_queue() {
@@ -455,8 +456,10 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
                 }
                 _ => {
                     for q in 0..self.inner.queues().len() {
-                        if queue_completion_gate(&mut self.inner, df, q, mem) {
-                            self.raise();
+                        if self.inner.queues().get(q).map(|r| r.indices().1) != before.get(q).copied() {
+                            if queue_completion_gate(&mut self.inner, df, q, mem) {
+                                self.raise();
+                            }
                         }
                     }
                 }
@@ -1148,6 +1151,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             self.config_generation = self.config_generation.wrapping_add(1);
             self.raise_config();
         }
+        let before: Vec<u16> = self.inner.queues().iter().map(|q| q.indices().1).collect();
         if !self.inner.poll(mem) {
             return false;
         }
@@ -1160,9 +1164,14 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
                 }
             }
             _ => {
+                // Only gate queues that actually completed something: notify_used_event updates
+                // signalled_used, so calling it on an idle queue would lose the next transition
+                // (QEMU only calls virtio_should_notify for the queue being notified).
                 for q in 0..nq {
-                    if queue_completion_gate(&mut self.inner, df, q, mem) {
-                        self.raise_queue(q);
+                    if self.inner.queues().get(q).map(|r| r.indices().1) != before.get(q).copied() {
+                        if queue_completion_gate(&mut self.inner, df, q, mem) {
+                            self.raise_queue(q);
+                        }
                     }
                 }
             }
@@ -1176,6 +1185,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             self.config_generation = self.config_generation.wrapping_add(1);
             self.raise_config();
         }
+        let before: Vec<u16> = self.inner.queues().iter().map(|q| q.indices().1).collect();
         if !self.inner.poll(&view) {
             return false;
         }
@@ -1189,8 +1199,10 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             }
             _ => {
                 for q in 0..nq {
-                    if queue_completion_gate(&mut self.inner, df, q, &view) {
-                        self.raise_queue(q);
+                    if self.inner.queues().get(q).map(|r| r.indices().1) != before.get(q).copied() {
+                        if queue_completion_gate(&mut self.inner, df, q, &view) {
+                            self.raise_queue(q);
+                        }
                     }
                 }
             }
