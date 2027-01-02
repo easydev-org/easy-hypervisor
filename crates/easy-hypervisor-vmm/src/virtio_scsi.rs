@@ -606,20 +606,24 @@ mod tests {
         p.mmio_read(0, 0x00, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0, "select word 0");
         p.mmio_read(0, 0x04, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 0, "word 0");
+        // word 0 carries QEMU's DEFINE_VIRTIO_COMMON_FEATURES (NOTIFY_ON_EMPTY/ANY_LAYOUT/
+        // INDIRECT_DESC/EVENT_IDX) on top of the device-specific bits (none for virtio-scsi).
+        assert_eq!(u32::from_le_bytes(b), crate::virtio_core::common_features_word0(), "word 0 = common features");
         // select word 1
         p.mmio_write(0, 0x00, &1u32.to_le_bytes(), &vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap());
         p.mmio_read(0, 0x04, &mut b);
         let w1 = u32::from_le_bytes(b);
         assert_eq!(w1 & 1, 1, "word 1 = VERSION_1");
-        assert_eq!(w1 & (1 << 2), 1 << 2, "VIRTIO_F_RING_PACKED offered");
+        // QEMU default: packed is NOT offered unless EHYP_PACKED (packed=false in QEMU).
+        assert_eq!(w1 & (1 << 2), if crate::virtio_core::packed_offer() { 1 << 2 } else { 0 },
+            "VIRTIO_F_RING_PACKED offered only when packed_offer()");
     }
 
     #[test]
     fn golden_identity_and_config() {
         let d = VirtioScsiCore::new(vec![lun()], 1);
         assert_eq!(d.device_id(), 8);
-        assert_eq!(d.features_word(0), 0);
+        assert_eq!(d.features_word(0), 0); // device-specific word (the transport adds common features)
         assert_eq!(d.features_word(1), 1);
         let mut cfg = Vec::new();
         d.config_bytes(&mut cfg);

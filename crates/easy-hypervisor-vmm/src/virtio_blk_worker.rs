@@ -648,8 +648,6 @@ fn worker_main(
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
     // QEMU iothread adaptive poll window for the shallow-queue CQ poll above.
     let mut blk_poll_ns: u64 = 0;
-    // QEMU vq->signalled_used: the used index at the last completion notification.
-    let mut blk_signalled_used: u16 = 0;
     // Read once: envcfg::get takes the global cache mutex and clones a String per call, which was
     // a measurable per-pass cost on the qd1 hot path (QEMU has no such per-iteration lookup).
     // QEMU's iothread default poll_max_ns is 32768, but only handlers that registered a poll
@@ -913,17 +911,9 @@ fn worker_main(
         if posted {
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
-            // QEMU parity (virtio_split_should_notify): compare the queue's used index against
-            // the last signalled used index (vq->signalled_used) with
-            // vring_need_event(used_event, new, old), not the pre-pass used index.
-            let allow = if shared.event_idx.load(Ordering::Acquire) {
-                let cur = q.indices().1;
-                let n = q.should_notify_event_idx(&*mem, blk_signalled_used, cur);
-                blk_signalled_used = cur;
-                n
-            } else {
-                true
-            };
+            // QEMU virtio_notify -> virtio_should_notify via the shared Ring helper
+            // (signalled_used + used_event with EVENT_IDX, NO_INTERRUPT flag without it).
+            let allow = q.notify_used_event(&*mem, shared.event_idx.load(Ordering::Acquire));
             if direct >= 0 {
                 if allow {
                     let one = 1u64.to_ne_bytes();

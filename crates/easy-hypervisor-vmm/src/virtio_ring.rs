@@ -72,6 +72,10 @@ pub struct Ring {
     used_wrap: bool,
     /// Packed ring: chains consumed asynchronously and not yet completed: (id, head_slot, wrap, slots).
     packed_meta: Vec<(u16, u16, bool, u16)>,
+    /// QEMU `vq->signalled_used`: the used index at the last completion notification. The
+    /// VIRTIO_F_EVENT_IDX check compares the current used index against THIS value (QEMU
+    /// virtio_split_should_notify / vring_packed_need_event), not against the pre-pass index.
+    pub signalled_used: u16,
 }
 
 impl Default for Ring {
@@ -91,6 +95,7 @@ impl Default for Ring {
             used_idx: 0,
             used_wrap: true,
             packed_meta: Vec::new(),
+            signalled_used: 0,
         }
     }
 }
@@ -113,6 +118,7 @@ impl Clone for Ring {
             used_idx: self.used_idx,
             used_wrap: self.used_wrap,
             packed_meta: Vec::new(),
+            signalled_used: self.signalled_used,
         }
     }
 }
@@ -262,6 +268,7 @@ impl Ring {
     pub fn set_ready(&mut self, ready: bool) {
         if ready {
             self.ready = true;
+            self.signalled_used = 0;
             if self.packed {
                 // Fresh packed ring per reset/ready (§2.7.5: avail wrap starts at 1).
                 self.avail_idx = 0;
@@ -873,6 +880,44 @@ impl Ring {
         let off = self.avail + AVAIL_RING_HEADER_SIZE + qsize * AVAIL_ELEMENT_SIZE;
         let Some(event) = read_u16(mem, off) else { return true };
         cur_used.wrapping_sub(event).wrapping_sub(1) < cur_used.wrapping_sub(prev_used)
+    }
+
+    /// QEMU `virtio_should_notify` (split rings, no EVENT_IDX): the driver clears/sets
+    /// `VRING_AVAIL_F_NO_INTERRUPT` (bit 0 of avail.flags) to suppress interrupts. With
+    /// EVENT_IDX negotiated the `used_event` field replaces the flag (virtio 1.2 §2.6.4.2).
+    pub fn split_interrupts_suppressed<M: GuestMem>(&self, mem: &M) -> bool {
+        if !self.ready || self.avail == 0 || self.packed {
+            return false;
+        }
+        read_u16(mem, self.avail).map(|f| f & 1 != 0).unwrap_or(false)
+    }
+
+    /// QEMU `virtio_notify` -> `virtio_should_notify` for the current used index:
+    ///  * `signalled_used` is the used index at the previous notification (QEMU vq->signalled_used);
+    ///  * with EVENT_IDX (`event_idx = true`): `vring_need_event(used_event, cur, signalled_used)`
+    ///    for split rings, the driver-event suppression for packed rings;
+    ///  * without EVENT_IDX: split rings honour `VRING_AVAIL_F_NO_INTERRUPT` (packed rings: the
+    ///    event suppression flags are still honoured via `packed_should_notify`).
+    /// Updates `signalled_used` to `cur` whenever the check runs (QEMU does this unconditionally
+    /// inside virtio_split_should_notify). Every device's completion path should call this one
+    /// helper so interrupt gating is identical across transports and devices.
+    pub fn notify_used_event<M: GuestMem>(&mut self, mem: &M, event_idx: bool) -> bool {
+        let cur = self.indices().1;
+        let old = self.signalled_used;
+        self.signalled_used = cur;
+        if !self.ready || self.avail == 0 {
+            return true;
+        }
+        if self.packed {
+            return self.packed_should_notify(mem, old, cur);
+        }
+        if !event_idx {
+            return !self.split_interrupts_suppressed(mem);
+        }
+        let qsize = self.qsize() as u64;
+        let off = self.avail + AVAIL_RING_HEADER_SIZE + qsize * AVAIL_ELEMENT_SIZE;
+        let Some(event) = read_u16(mem, off) else { return true };
+        cur.wrapping_sub(event).wrapping_sub(1) < cur.wrapping_sub(old)
     }
 
     /// Packed driver-event suppression (virtio 1.2 §2.8.10/§2.8.14): the Driver Event Suppression

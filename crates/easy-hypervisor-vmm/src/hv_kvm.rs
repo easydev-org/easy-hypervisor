@@ -202,7 +202,7 @@ impl Hypervisor for KvmHv {
             tracing::warn!("KVM_CAP_X86_USER_SPACE_MSR unsupported");
         }
         if self.kvm.check_extension_int(kvm_ioctls::Cap::X86MsrFilter) > 0
-            && std::env::var("EHYP_NO_MSR35").is_err()
+            && !crate::envcfg::flag("EHYP_NO_MSR35")
         {
             let bitmap = [0u8; 1];
             let range = kvm_ioctls::MsrFilterRange {

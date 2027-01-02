@@ -712,8 +712,12 @@ impl VirtioPciGpu {
                 // deliver the completion MSI-X (Windows' virtio-gpu driver blocks on it).
                 let idx = pc::u16_at(data) as u32;
                 self.core.notify(idx, mem);
-                if (idx as usize) < 2 {
+                // The core's notify_queue already applied the shared virtio_should_notify gate
+                // (Ring::notify_used_event) and set irq_pending only when the driver wants an
+                // interrupt; deliver the MSI-X for that queue now.
+                if (idx as usize) < 2 && self.core.irq_pending {
                     self.raise_queue_msix(idx as usize);
+                    self.core.irq_pending = false;
                 }
             }
             pc::Window::DeviceCfg(coff) => {

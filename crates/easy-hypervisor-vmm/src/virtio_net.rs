@@ -130,6 +130,11 @@ pub struct VirtioNetMmio {
     pub gsi: u32,
     pub irq_pending: bool,
     pub deassert: bool,
+    /// Bitmask of queues whose completion notification passed the QEMU `virtio_should_notify`
+    /// gate (Ring::notify_used_event) since the last consumption. The PCI shell delivers the
+    /// interrupt for exactly these queues (direct irqfd / MSI-X / INTx) instead of re-evaluating
+    /// used_event itself, so the gating lives in one place (Ring).
+    pub pending_notify: u64,
     /// Real host TAP backend (qemu `-netdev tap`). When `Some`, TX frames go out the tap and a reader
     /// thread feeds received frames into `rx_inbox`; when `None`, the device is the slirp-like loopback
     /// (DHCP/ARP answered in-process), which is what boots a guest with no host privileges.
@@ -180,6 +185,7 @@ impl VirtioNetMmio {
             gsi,
             irq_pending: false,
             deassert: false,
+            pending_notify: 0,
             #[cfg(unix)]
             tap: None,
             rx_inbox: None,
@@ -464,7 +470,7 @@ impl VirtioNetMmio {
         self.queues[ctrl_idx] = ring;
         self.mac = new_mac;
         self.publish_avail_event(mem, ctrl_idx);
-        self.raise_interrupt();
+        self.notify_queue_completion(ctrl_idx, mem);
         drained.any_used
     }
 
@@ -569,17 +575,15 @@ impl VirtioNetMmio {
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
     pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> (bool, bool) {
         let tx_q = pair * 2 + 1;
-        let prev_used = self.queues[tx_q].indices().1;
         // Fast path for the common netbench shape (one frame per kick): exactly one available
         // split-ring chain of two direct descriptors (12-byte virtio-net header + frame) whose
         // frame is not ARP/DHCP (the general path would just drop it). Serves it without the
         // batch Vec take/restore or the per-chain Vec allocation, then pumps RX as usual.
         if let Some(true) = self.process_tx_single_fast(pair, mem) {
             // QEMU parity: virtio_net_flush_tx() calls virtio_notify(vdev, tx_vq) per packet
-            // right after virtqueue_push (used_event/signalled_used gated), not once at the end
-            // of the whole batch. Signal the TX completion here (the PCI path writes the direct
-            // irqfd with the same EVENT_IDX check) so the guest can re-kick immediately.
-            self.raise_interrupt_q(mem, tx_q, prev_used);
+            // right after virtqueue_push (used_event/signalled_used gated via the shared
+            // Ring::notify_used_event), not once at the end of the whole batch.
+            self.notify_queue_completion(tx_q, mem);
             let rx_used = self.pump_all_rx(mem);
             return (true, rx_used);
         }
@@ -722,8 +726,9 @@ impl VirtioNetMmio {
         any_used |= drained.any_used;
         self.publish_avail_event(mem, tx_q);
         if drained.any_used {
-            // QEMU parity: notify after each flush pass (virtio_notify is used_event gated).
-            self.raise_interrupt_q(mem, tx_q, prev_used);
+            // QEMU parity: notify after each flush pass (Ring::notify_used_event gates on
+            // used_event/signalled_used, or NO_INTERRUPT when EVENT_IDX is off).
+            self.notify_queue_completion(tx_q, mem);
         }
         if !self.queues[tx_q].has_pending(mem) {
             break;
@@ -997,7 +1002,6 @@ impl VirtioNetMmio {
         if self.rx_pending.is_empty() {
             return false;
         }
-        let prev_used = self.queues[rx_q].indices().1;
         let mut ring = std::mem::take(&mut self.queues[rx_q]);
         // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
         // every guest-posted RX buffer (up to 256) even when only a couple of frames existed, and then
@@ -1052,7 +1056,7 @@ impl VirtioNetMmio {
         self.queues[rx_q] = ring;
         tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), pair, "PROC_RX");
         self.publish_avail_event(mem, rx_q);
-        self.raise_interrupt_q(mem, rx_q, prev_used);
+        self.notify_queue_completion(rx_q, mem);
         drained.any_used
     }
 
@@ -1157,34 +1161,27 @@ impl VirtioNetMmio {
         self.irq_pending = true;
     }
 
+    /// QEMU `virtio_notify(vdev, vq)` for queue `qidx`: gate on the shared Ring used-event check
+    /// (signalled_used + used_event, or NO_INTERRUPT when EVENT_IDX is off) and, if the driver
+    /// wants an interrupt, raise the core interrupt and record the queue for the transport.
+    pub(crate) fn notify_queue_completion<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
+        let ei = self.event_idx_enabled();
+        let Some(q) = self.queues.get_mut(qidx) else { return false };
+        if !q.notify_used_event(mem, ei) {
+            return false;
+        }
+        if qidx < 64 {
+            self.pending_notify |= 1u64 << qidx;
+        }
+        self.raise_interrupt();
+        true
+    }
+
     /// True when the driver negotiated VIRTIO_F_EVENT_IDX (bit 29).
     pub(crate) fn event_idx_enabled(&self) -> bool {
         self.tp.driver_features & (1u64 << 29) != 0
     }
 
-    /// EVENT_IDX check for queue `qidx` after its used index moved `prev_used -> cur_used`:
-    /// returns false when the driver suppressed interrupts until its `used_event`.
-    pub(crate) fn event_idx_allows<M: GuestMem>(&self, qidx: usize, prev_used: u16, mem: &M) -> bool {
-        // Honor the driver's used_event (EVENT_IDX interrupt suppression): the driver sets
-        // used_event = last_used + 3/4 free in enable_cb_delayed, so completion interrupts are
-        // batched (QEMU: ~111 IRQs per 1000 frames). Earlier this stalled TX only because
-        // process_tx stopped after 8 drain rounds with frames pending; it now loops until the
-        // ring is drained, so honoring used_event is safe.
-        if !self.event_idx_enabled() {
-            return true;
-        }
-        let Some(q) = self.queues.get(qidx) else { return true };
-        q.should_notify_event_idx(mem, prev_used, q.indices().1)
-    }
-
-    /// Raise the completion interrupt for queue `qidx` honoring VIRTIO_F_EVENT_IDX when the driver
-    /// negotiated it: the driver suppresses interrupts until `used_event`; otherwise always raise.
-    fn raise_interrupt_q<M: GuestMem>(&mut self, mem: &M, qidx: usize, prev_used: u16) {
-        if !self.event_idx_allows(qidx, prev_used, mem) {
-            return;
-        }
-        self.raise_interrupt();
-    }
 
     /// Publish avail_event for `qidx` when EVENT_IDX is negotiated (after draining the queue).
     fn publish_avail_event<M: GuestMem>(&mut self, mem: &M, qidx: usize) {

@@ -199,7 +199,7 @@ impl GpuCore {
 
     pub fn device_features(&self, sel: u32) -> u32 {
         match sel {
-            0 => 1u32 << GPU_F_EDID, // EDID only (2D is the base; no VIRGL/BLOB/UUID)
+            0 => (1u32 << GPU_F_EDID) | crate::virtio_core::common_features_word0(), // EDID + QEMU common transport features
             1 => 1
                 | if crate::virtio_core::packed_offer() { 1 << 2 } else { 0 }
                 | crate::virtio_core::evio_offer(), // VERSION_1 (+PACKED if EHYP_PACKED) + evio bits
@@ -272,7 +272,22 @@ impl GpuCore {
         let mut ring = std::mem::take(&mut self.queues[1]);
         let _ = ring.drain(mem, |_head, _chain| Some(0));
         self.queues[1] = ring;
-        self.raise_interrupt();
+        self.notify_queue(1, mem);
+    }
+
+    /// QEMU `virtio_notify`: gate the completion interrupt on the shared Ring used-event check
+    /// (signalled_used + used_event / NO_INTERRUPT) and publish avail_event with EVENT_IDX.
+    pub(crate) fn notify_queue<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
+        let event_idx = self.tp.driver_features & crate::virtio_core::VIRTIO_F_EVENT_IDX_BIT != 0;
+        let Some(q) = self.queues.get_mut(qidx) else { return false };
+        let notify = q.notify_used_event(mem, event_idx);
+        if event_idx {
+            q.publish_avail_event(mem);
+        }
+        if notify {
+            self.raise_interrupt();
+        }
+        notify
     }
 
     fn process_control<M: GuestMem>(&mut self, mem: &M) {
@@ -300,7 +315,7 @@ impl GpuCore {
             Some(used_len)
         });
         self.queues[0] = ring;
-        self.raise_interrupt();
+        self.notify_queue(0, mem);
     }
 
     fn raise_interrupt(&mut self) {

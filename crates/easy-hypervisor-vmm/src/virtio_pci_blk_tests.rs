@@ -183,7 +183,9 @@ mod msix_e2e {
         // Driver event suppression structure: ENABLE (interrupt always).
         vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(driver_ev)).unwrap();
         vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(driver_ev + 2)).unwrap();
-        // Negotiate VIRTIO_F_RING_PACKED (bit 34 = word 1 bit 2).
+        // Negotiate VIRTIO_F_RING_PACKED (bit 34 = word 1 bit 2). Packed is only offered when
+        // packed_offer() is on (QEMU packed=false default), so force it for this test.
+        crate::virtio_core::set_packed_offer_for_test(Some(true));
         dev.write_common(0x08, &1u32.to_le_bytes());
         dev.write_common(0x0c, &(1u32 << 2).to_le_bytes());
         dev.write_common(0x18, &8u16.to_le_bytes());
@@ -209,6 +211,7 @@ mod msix_e2e {
         let mut data = [0u8; 4];
         vm_memory::Bytes::read_slice(&mem, &mut data, GuestAddress(data_addr)).unwrap();
         assert_eq!(data, [0xAB; 4], "disk data copied to guest");
+        crate::virtio_core::set_packed_offer_for_test(None);
     }
 
     // If MSI-X is not enabled, no MSI is raised (this device is MSI-X only; no INTx fallback).

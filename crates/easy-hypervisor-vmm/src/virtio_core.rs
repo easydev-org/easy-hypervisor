@@ -62,8 +62,33 @@ pub fn set_evio_offer(word1: u32) {
 /// so a default ehyp VM must not advertise bit 34 either; Linux then uses split rings like it
 /// does under QEMU. Set EHYP_PACKED=1 to offer packed (the evio driver negotiates it).
 pub fn packed_offer() -> bool {
-    std::env::var_os("EHYP_PACKED").is_some()
+    let ov = PACKED_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if ov >= 0 {
+        return ov == 1;
+    }
+    crate::envcfg::flag("EHYP_PACKED")
 }
+
+/// Test-only override of `packed_offer()` (-1 = use the environment, 0 = off, 1 = on) so unit
+/// tests can exercise both the QEMU-default split-ring path and the optional packed path.
+static PACKED_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(test)]
+pub(crate) fn set_packed_offer_for_test(v: Option<bool>) {
+    PACKED_OVERRIDE.store(match v { Some(true) => 1, Some(false) => 0, None => -1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// QEMU `DEFINE_VIRTIO_COMMON_FEATURES` (virtio.h): every virtio device offers these transport
+/// features by default. `packed` and `queue_reset` are QEMU properties too, but ehyp only offers
+/// packed behind `EHYP_PACKED` and does not implement per-queue reset, so they are not offered.
+///  - VIRTIO_F_NOTIFY_ON_EMPTY (24), VIRTIO_F_ANY_LAYOUT (27),
+///    VIRTIO_F_RING_INDIRECT_DESC (28), VIRTIO_F_RING_EVENT_IDX (29).
+pub fn common_features_word0() -> u32 {
+    (1u32 << 24) | (1u32 << 27) | (1u32 << 28) | (1u32 << 29)
+}
+
+/// VIRTIO_F_RING_EVENT_IDX feature bit (global 29, word 0).
+pub const VIRTIO_F_EVENT_IDX_BIT: u64 = 1u64 << 29;
 
 pub fn evio_offer() -> u32 {
     EVIO_OFFER.load(std::sync::atomic::Ordering::SeqCst)
@@ -278,6 +303,9 @@ impl<D: VirtioDevice> DevInfo for D {
     }
     fn features_word(&self, sel: u32) -> u32 {
         let mut w = VirtioDevice::features_word(self, sel);
+        if sel == 0 {
+            w |= common_features_word0();
+        }
         if sel == 1 && self.supports_packed() && packed_offer() {
             w |= 1 << 2; // VIRTIO_F_RING_PACKED = feature bit 34
         }
@@ -297,6 +325,26 @@ pub struct VirtioMmio<D: VirtioDevice> {
     pub gsi: u32,
     irq_pending: bool,
     deassert: bool,
+}
+
+/// QEMU `virtio_notify(vdev, vq)` for the generic transports: the device core just serviced a
+/// queue, so run the shared `virtio_should_notify` check (Ring::notify_used_event: signalled_used
+/// + used_event with EVENT_IDX, or the NO_INTERRUPT flag without it) and publish `avail_event`
+/// when EVENT_IDX is negotiated (QEMU virtio_queue_set_notification(vq, 1) after each pass).
+/// Returns true when the transport should raise the queue's interrupt.
+fn queue_completion_gate<D: VirtioDevice, M: GuestMem>(
+    dev: &mut D,
+    driver_features: u64,
+    q: usize,
+    mem: &M,
+) -> bool {
+    let event_idx = driver_features & VIRTIO_F_EVENT_IDX_BIT != 0;
+    let Some(ring) = dev.queues_mut().get_mut(q) else { return true };
+    let notify = ring.notify_used_event(mem, event_idx);
+    if event_idx {
+        ring.publish_avail_event(mem);
+    }
+    notify
 }
 
 impl<D: VirtioDevice> VirtioMmio<D> {
@@ -352,8 +400,17 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         }
         match outcome {
             WriteOutcome::Notify(q) => {
-                if self.inner.notify(q, mem) {
+                if self.inner.notify(q, mem)
+                    && queue_completion_gate(&mut self.inner, self.tp.driver_features, q, mem)
+                {
                     self.raise();
+                }
+                if let Some(pq) = self.inner.poll_queue() {
+                    if pq < self.inner.queues().len()
+                        && queue_completion_gate(&mut self.inner, self.tp.driver_features, pq, mem)
+                    {
+                        self.raise();
+                    }
                 }
             }
             WriteOutcome::StatusReset => {
@@ -389,14 +446,31 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
             self.irq_pending = true;
         }
         if self.inner.poll(mem) {
-            self.raise();
+            let df = self.tp.driver_features;
+            match self.inner.poll_queue() {
+                Some(q) if q < self.inner.queues().len() => {
+                    if queue_completion_gate(&mut self.inner, df, q, mem) {
+                        self.raise();
+                    }
+                }
+                _ => {
+                    for q in 0..self.inner.queues().len() {
+                        if queue_completion_gate(&mut self.inner, df, q, mem) {
+                            self.raise();
+                        }
+                    }
+                }
+            }
         }
     }
     fn notify_queues(&self) -> Vec<u32> {
         self.inner.async_notify_queues()
     }
     fn notify_queue(&mut self, qidx: u32, mem: &GuestMemoryMmap) {
-        if self.inner.notify(qidx as usize, mem) {
+        let q = qidx as usize;
+        if self.inner.notify(q, mem)
+            && queue_completion_gate(&mut self.inner, self.tp.driver_features, q, mem)
+        {
             self.raise();
         }
     }
@@ -611,6 +685,9 @@ impl<D: VirtioDevice> VirtioPci<D> {
             used: q.used,
         };
         let mut dfw = self.inner.features_word(self.device_feature_select);
+        if self.device_feature_select == 0 {
+            dfw |= common_features_word0();
+        }
         if self.device_feature_select == 1 && self.inner.supports_packed() && packed_offer() {
             dfw |= 1 << 2; // VIRTIO_F_RING_PACKED (bit 34)
         }
@@ -1073,11 +1150,18 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             return false;
         }
         let nq = self.num_queues();
+        let df = self.driver_features;
         match self.inner.poll_queue() {
-            Some(q) if q < nq => self.raise_queue(q),
+            Some(q) if q < nq => {
+                if queue_completion_gate(&mut self.inner, df, q, mem) {
+                    self.raise_queue(q);
+                }
+            }
             _ => {
                 for q in 0..nq {
-                    self.raise_queue(q);
+                    if queue_completion_gate(&mut self.inner, df, q, mem) {
+                        self.raise_queue(q);
+                    }
                 }
             }
         }
@@ -1094,11 +1178,18 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             return false;
         }
         let nq = self.num_queues();
+        let df = self.driver_features;
         match self.inner.poll_queue() {
-            Some(q) if q < nq => self.raise_queue(q),
+            Some(q) if q < nq => {
+                if queue_completion_gate(&mut self.inner, df, q, &view) {
+                    self.raise_queue(q);
+                }
+            }
             _ => {
                 for q in 0..nq {
-                    self.raise_queue(q);
+                    if queue_completion_gate(&mut self.inner, df, q, &view) {
+                        self.raise_queue(q);
+                    }
                 }
             }
         }
@@ -1156,14 +1247,18 @@ impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
                 } else {
                     usize::MAX
                 };
-                if q < nq && self.inner.notify(q, mem) {
+                if q < nq && self.inner.notify(q, mem)
+                    && queue_completion_gate(&mut self.inner, self.driver_features, q, mem)
+                {
                     self.raise_queue(q);
                 }
                 // The notify may have queued work for a DIFFERENT queue (e.g. virtio-serial
                 // pumping control-in packets when the guest kicks control-out); raise that
                 // queue's vector too if the device reports one.
                 if let Some(pq) = self.inner.poll_queue() {
-                    if pq < nq {
+                    if pq < nq
+                        && queue_completion_gate(&mut self.inner, self.driver_features, pq, mem)
+                    {
                         self.raise_queue(pq);
                     }
                 }
