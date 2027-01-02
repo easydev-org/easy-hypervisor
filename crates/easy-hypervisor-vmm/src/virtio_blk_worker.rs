@@ -650,6 +650,11 @@ fn worker_main(
     let mut blk_poll_ns: u64 = 0;
     // QEMU vq->signalled_used: the used index at the last completion notification.
     let mut blk_signalled_used: u16 = 0;
+    // Read once: envcfg::get takes the global cache mutex and clones a String per call, which was
+    // a measurable per-pass cost on the qd1 hot path (QEMU has no such per-iteration lookup).
+    let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(32_768);
     // Shared avail-ring state for the ppoll-time check (QEMU virtio_queue_host_notifier_aio_poll:
     // `vq->vring.desc && !virtio_queue_empty(vq)`): bit 63 = ready && desc != 0, bits 48..63 =
     // avail ring GPA, bits 0..16 = next_avail. Written whenever the geometry changes or next_avail
@@ -732,9 +737,6 @@ fn worker_main(
             // qd1 guest that posts its next request within poll_ns is picked up without a
             // blocking wait + futex wake. Use ppoll with the nanosecond poll window (poll(2)
             // only has millisecond resolution); when poll_ns is 0 this is the plain blocking wait.
-            let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(32_768);
             let mut fds = [
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
@@ -958,9 +960,6 @@ fn worker_main(
             // completion queue for up to poll_ns before blocking; the window starts at 4us,
             // doubles on progress up to poll_max_ns, and resets to 0 when the iteration took
             // longer than poll_max_ns. Same model as the virtio-net worker.
-            let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(32_768);
             let iter_start = std::time::Instant::now();
             if poll_max_ns > 0 && blk_poll_ns > 0 {
                 let deadline = std::time::Instant::now()
