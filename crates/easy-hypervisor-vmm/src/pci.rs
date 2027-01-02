@@ -610,7 +610,7 @@ pub trait PciDeviceInfo: Send {
     fn wants_pci_poll(&self) -> bool {
         false
     }
-    /// Periodic device poll for devices that do background work (e.g. virtio-net's slirp TCP
+    /// Periodic device poll for devices that do background work (e.g. virtio-net's TAP
     /// forwarder draining host->guest data). Default: nothing. Returns true if it queued RX frames.
     fn poll_net(&mut self, _mem: &crate::GuestMem) -> bool {
         false

@@ -31,19 +31,6 @@ impl MicroVm {
         if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
-        let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
-            .map_err(VmmError::Load)?;
-        // The host HTTP share (if configured) is reachable from a slirp-only guest at
-        // 172.30.0.1:<share-port> / 10.0.2.2:<share-port>; without this forward a guest with no tap
-        // could not fetch files (e.g. SetupComplete.cmd downloading easyvm-agent).
-        let share_forward: Option<(u16, crate::net_forward::ForwardTarget)> = config
-            .share
-            .as_ref()
-            .and_then(|sh| {
-                let port: u16 = sh.listen.rsplit(':').next()?.parse().ok()?;
-                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                Some((port, crate::net_forward::ForwardTarget::Tcp(addr)))
-            });
         let fw = config
             .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
@@ -822,47 +809,12 @@ impl MicroVm {
                         #[cfg(not(unix))]
                         {
                             let _ = c;
-                            tracing::warn!("virtio-net: TAP is Linux-only; using the in-process slirp backend");
+                            tracing::warn!("virtio-net: TAP is Linux-only; no network data plane");
                         }
                     }
-                    // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
-                    if let Some(t) = &agent_forward {
-                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
-                    } else {
-                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
-                    }
-                    if let Some((port, t)) = &share_forward {
-                        n.add_forward(*port, t.clone());
-                    }
-                    if let Some(nc) = config.network.as_ref() {
-                        let fwds: Vec<crate::slirp::PortForward> = nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
-                        let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
-                        n.configure_slirp(&fwds, dns);
-                    }
-                    { let c = ctl.clone(); n.set_wake(std::sync::Arc::new(move || c.notify_wake())); }
-                    // P5 device process isolation: host-side net backend in a child process.
-                    #[cfg(unix)]
-                    if config.sandbox.device_process {
-                        let mac = ncfg.and_then(|c| crate::parse_mac(&c.mac)).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let ft = agent_forward.clone();
-                        let nb = crate::net_backend::NetBackendConfig {
-                            mac,
-                            forward: Some(ft.clone().unwrap_or_default()),
-                            forward_port: crate::net_forward::DEFAULT_REVERSE_PORT,
-                            extras: share_forward.iter().map(|(p, t)| (*p, t.clone())).collect(),
-                            slirp_forwards: config.network.as_ref().map(|nc| nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect()).unwrap_or_default(),
-                            dns: config.network.as_ref().and_then(|nc| nc.dns.as_ref()).and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53))),
-                            tap: config.network.as_ref().filter(|c| c.up && !c.tap.is_empty()).map(|c| c.tap.clone()),
-                        };
-                        let c = ctl.clone();
-                        match crate::net_backend::spawn_process(&nb, std::sync::Arc::new(move || c.notify_wake())) {
-                            Ok(p) => {
-                                tracing::info!(pid = p.pid, "pci net backend running in isolated child process");
-                                n.set_net_process(p);
-                            }
-                            Err(e) => tracing::warn!(err = %e, "pci net backend process spawn failed; using in-process backend"),
-                        }
-                    }
+                    // Network data plane is TAP-only (Cloud Hypervisor / QEMU `-netdev tap` model):
+                    // the in-process slirp/NAT backend was removed. TAP is attached below when
+                    // `[network] tap/up` is set; otherwise the NIC has no data plane.
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                     }
@@ -1517,19 +1469,6 @@ impl MicroVm {
         if config.input.applesmc {
             return Err(crate::device_support::missing("dev-applesmc", "AppleSMC"));
         }
-        let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
-            .map_err(VmmError::Load)?;
-        // The host HTTP share (if configured) is reachable from a slirp-only guest at
-        // 172.30.0.1:<share-port> / 10.0.2.2:<share-port>; without this forward a guest with no tap
-        // could not fetch files (e.g. SetupComplete.cmd downloading easyvm-agent).
-        let share_forward: Option<(u16, crate::net_forward::ForwardTarget)> = config
-            .share
-            .as_ref()
-            .and_then(|sh| {
-                let port: u16 = sh.listen.rsplit(':').next()?.parse().ok()?;
-                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                Some((port, crate::net_forward::ForwardTarget::Tcp(addr)))
-            });
         let kernel_path = config
             .kernel
             .as_ref()
@@ -1786,41 +1725,9 @@ impl MicroVm {
                         }
                     } else {
                     let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
-                    if let Some(t) = &agent_forward {
-                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
-                    } else {
-                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
-                    }
-                    if let Some((port, t)) = &share_forward {
-                        n.add_forward(*port, t.clone());
-                    }
-                    if let Some(nc) = config.network.as_ref() {
-                        let fwds: Vec<crate::slirp::PortForward> = nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
-                        let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
-                        n.configure_slirp(&fwds, dns);
-                    }
+                    // Network data plane is TAP-only (in-process slirp/NAT removed): the TAP is
+                    // attached below when `[network] tap/up` is set.
                     { let c = ctl.clone(); n.set_wake(std::sync::Arc::new(move || c.notify_wake())); }
-                    #[cfg(unix)]
-                    if config.sandbox.device_process {
-                        let mac = config.network.as_ref().and_then(|c| crate::parse_mac(&c.mac)).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let nb = crate::net_backend::NetBackendConfig {
-                            mac,
-                            forward: Some(agent_forward.clone().unwrap_or_default()),
-                            forward_port: crate::net_forward::DEFAULT_REVERSE_PORT,
-                            extras: share_forward.iter().map(|(p, t)| (*p, t.clone())).collect(),
-                            slirp_forwards: config.network.as_ref().map(|nc| nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect()).unwrap_or_default(),
-                            dns: config.network.as_ref().and_then(|nc| nc.dns.as_ref()).and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53))),
-                            tap: None,
-                        };
-                        let c = ctl.clone();
-                        match crate::net_backend::spawn_process(&nb, std::sync::Arc::new(move || c.notify_wake())) {
-                            Ok(p) => {
-                                tracing::info!(pid = p.pid, "pci net backend running in isolated child process");
-                                n.set_net_process(p);
-                            }
-                            Err(e) => tracing::warn!(err = %e, "pci net backend process spawn failed; using in-process backend"),
-                        }
-                    }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                     }

@@ -157,7 +157,6 @@ pub mod pvh;
 pub mod net_forward;
 /// P5 device-process isolation for virtio-net (host-side backend child process).
 #[cfg(unix)]
-pub mod net_backend;
 pub mod share;
 pub mod snapshot;
 /// Live migration (pre-copy dirty-page logging + stop-and-copy).
@@ -186,7 +185,6 @@ pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
 pub mod guest_mem;
-pub mod slirp;
 #[cfg(unix)]
 pub mod vhost_user;
 #[cfg(unix)]

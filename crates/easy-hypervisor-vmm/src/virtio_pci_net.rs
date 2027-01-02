@@ -157,46 +157,14 @@ impl VirtioPciNet {
     #[cfg(not(unix))]
     pub fn spawn_tap_reader(&self, _wake: impl Fn() + Send + 'static) {}
 
-    /// Enable the in-process slirp-style TCP forwarder so the guest can reach a host-local TCP service
-    /// at `10.0.2.2:<host_port>` (used for the reverse agent on 47590). No real tap needed.
-    pub fn enable_forwarder(&mut self, host_port: u16) {
-        let mac = self.core.mac_for_forwarder();
-        self.core.forwarder = Some(crate::net_forward::TcpForwarder::new(host_port, mac));
-    }
-
-    /// Forward guest 10.0.2.2:47590 to an explicit host target (per-VM control-daemon ingress).
-    pub fn enable_forwarder_to(&mut self, listen_port: u16, target: crate::net_forward::ForwardTarget) {
-        let mac = self.core.mac_for_forwarder();
-        self.core.forwarder = Some(crate::net_forward::TcpForwarder::new_to(listen_port, target, mac));
-    }
-
-    /// Install the per-VM wake callback on the slirp and the TCP forwarder.
+    /// Install the per-VM wake callback (the TAP reader thread calls it when a frame arrives).
     pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         self.core.set_wake(wake);
-    }
-    /// P5: route the host-side network backend to a child process.
-    #[cfg(unix)]
-    pub fn set_net_process(&mut self, p: crate::net_backend::NetBackendProc) {
-        self.core.set_net_process(p);
     }
     /// Completion future fired on host-producer data (P1-3).
     pub fn completion_signal(&self) -> crate::defer::EventSignal {
         self.core.completion_signal()
     }
-
-    /// Configure static port forwards (tcp/udp) and optional DNS override for the slirp.
-    pub fn configure_slirp(&mut self, forwards: &[crate::slirp::PortForward], dns: Option<std::net::SocketAddr>) {
-        self.core.configure_slirp(forwards, dns);
-    }
-
-    /// Add another guest-visible TCP port (e.g. the host HTTP share's port) to the in-process
-    /// forwarder, so the guest can reach it at 10.0.2.2:<port> / 172.30.0.1:<port> without a tap.
-    pub fn add_forward(&mut self, listen_port: u16, target: crate::net_forward::ForwardTarget) {
-        if let Some(f) = self.core.forwarder.as_mut() {
-            f.add_forward_target(listen_port, target);
-        }
-    }
-
 
     /// Service a queue notify for queue `idx` (TX/control from the ioeventfd worker, or the
     /// legacy exit path). The core records every queue whose completion passed the shared QEMU
@@ -391,7 +359,7 @@ impl VirtioPciNet {
         pc::msix_bar_index(self.is_transitional())
     }
 
-    /// VIRTIO_F_VERSION_1 (bit 32). Matches the modern base (MAC + STATUS) so the same slirp path runs.
+    /// VIRTIO_F_VERSION_1 (bit 32). Matches the modern base (MAC + STATUS).
     fn legacy_device_features(&self) -> u64 {
         // Legacy (0.9.5) drivers see the SAME low-32 feature set as modern ones. In particular Solaris
         // 11.4's `vtionet` takes the legacy path on our transitional id (pci1af4,1000) and REFUSES to
@@ -537,7 +505,7 @@ impl VirtioPciNet {
                         }
                     }
                 } else if bits != 0 {
-                    // A TX may have produced an in-process reply (DHCP/ARP/forwarder) on RX; a
+                    // A TX may have produced a completion; a
                     // completed request sets the used bit and asserts INTA.
                     self.legacy_isr |= 1;
                     self.legacy_irq = true;
@@ -922,14 +890,10 @@ impl PciDeviceInfo for VirtioPciNet {
 
 impl VirtioPciNet {
     fn poll_net_generic<M: GuestMem>(&mut self, mem: &M) -> bool {
-        // Fast path: nothing can be pending if there is no forwarder/slirp session/rx_pending. This
+        // Fast path: nothing can be pending if there is no TAP RX frame and no queued RX frame. This
         // walks the per-exit PCI poll loop, so skipping the Instant::now() + mutex work matters on
         // exit-heavy workloads (serial, blk).
-        if self.core.rx_pending.is_empty()
-            && !self.core.tap_rx_pending()
-            && self.core.forwarder.as_ref().map(|f| f.idle()).unwrap_or(true)
-            && self.core.slirp.idle()
-        {
+        if self.core.rx_pending.is_empty() && !self.core.tap_rx_pending() {
             return false;
         }
         // Remember each active RX queue's used index so asynchronous delivery can signal the
@@ -938,14 +902,9 @@ impl VirtioPciNet {
         // unrelated exit).
         let n = (self.core.active_rx_pairs as usize).clamp(1, self.core.queue_pairs as usize);
         let before: Vec<u16> = (0..n).map(|p| self.core.queues[p * 2].indices().1).collect();
-        let mut delivered = self.core.pump_forwarder(mem);
-        // REAL TAP: deliver frames the host reader thread received into the guest RX queue.
-        if self.core.pump_tap_rx(mem) {
-            delivered = true;
-        }
-        // Flush any frames stranded in rx_pending (e.g. a DHCP OFFER produced during TX while the
-        // guest's RX ring was momentarily empty). Without this they wait for the guest's NEXT
-        // transmit, which starves DHCP: the guest is waiting for exactly this reply.
+        // TAP: deliver frames the host reader thread received into the guest RX queue, then flush
+        // any frames left in rx_pending.
+        let mut delivered = self.core.pump_tap_rx(mem);
         if self.core.flush_rx(mem) {
             delivered = true;
         }

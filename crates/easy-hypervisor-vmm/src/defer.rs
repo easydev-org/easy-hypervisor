@@ -166,7 +166,7 @@ impl PollTokenWaiter {
 /// is cleared when the waiter wakes, and signals arriving before the next `wait()` coalesce.
 ///
 /// This is the future-based completion path the run-loop reactor uses for host-completion devices
-/// (virtio-net slirp/forwarder replies, virtio-gpu control completion, virtio-serial, virtio-snd
+/// (virtio-net TAP RX, virtio-gpu control completion, virtio-serial, virtio-snd
 /// pacing): a device wakes the reactor with a Future instead of only writing a raw eventfd.
 #[derive(Clone, Default)]
 pub struct EventSignal {

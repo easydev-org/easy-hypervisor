@@ -116,13 +116,6 @@ fn main() -> ExitCode {
         },
         // P5 device-process isolation: virtio-net host-side backend child process.
         #[cfg(unix)]
-        Some("net-backend") => match easy_hypervisor_vmm::net_backend::run_backend_process() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("easy-hypervisor net-backend: {e}");
-                ExitCode::FAILURE
-            }
-        },
         Some("supervise") => match supervise(args.collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

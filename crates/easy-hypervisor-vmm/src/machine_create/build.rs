@@ -424,50 +424,11 @@ pub(crate) fn build_virtio_devices(
                 derive_mac(&ncfg.tap)
             };
             nd.set_mac(mac);
-            // Guest->host TCP forwarding (slirp gateway 10.0.2.2): the reverse-agent port plus any
-            // configured `[network] forward = \"tcp:...\"`. MEASURED: without this on the microvm
-            // path, guest connect() to 10.0.2.2:47590 got no SYN-ACK (the PC path enables it, the
-            // microvm build forgot), so net benchmarks and the agent bridge timed out.
-            match crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward) {
-                Ok(Some(t)) => nd.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t),
-                _ => nd.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT),
-            }
-            {
-                let fwds: Vec<crate::slirp::PortForward> = ncfg.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
-                let dns = ncfg.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
-                nd.configure_slirp(&fwds, dns);
-            }
+            // Network data plane is TAP-only (in-process slirp/NAT removed): TAP is attached below
+            // when `[network] tap/up` is set; otherwise the NIC has no data plane.
             nd.set_wake(wake_arc.clone());
-            // P5 device process isolation: when `[sandbox] device_process = true`, the host-side
-            // network backend (slirp + TCP forwarder + optional TAP) runs in a child process; the
-            // in-process slirp/forwarder/tap configured above is then unused.
-            #[cfg(unix)]
-            if config.sandbox.device_process && !(ncfg.up && !ncfg.tap.is_empty() && false) {
-                match crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward) {
-                    Ok(ft) => {
-                        let primary = ft;
-                        let cfg_nb = crate::net_backend::NetBackendConfig {
-                            mac,
-                            forward: primary.clone(),
-                            forward_port: crate::net_forward::DEFAULT_REVERSE_PORT,
-                            extras: Vec::new(),
-                            slirp_forwards: ncfg.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect(),
-                            dns: ncfg.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53))),
-                            tap: if ncfg.up && !ncfg.tap.is_empty() { Some(ncfg.tap.clone()) } else { None },
-                        };
-                        match crate::net_backend::spawn_process(&cfg_nb, wake_arc.clone()) {
-                            Ok(p) => {
-                                tracing::info!(pid = p.pid, "net backend running in isolated child process");
-                                nd.set_net_process(p);
-                            }
-                            Err(e) => tracing::warn!(err = %e, "net backend process spawn failed; using in-process backend"),
-                        }
-                    }
-                    Err(e) => tracing::warn!(err = %e, "net backend process: bad agent forward; using in-process backend"),
-                }
-            }
             tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
-            if ncfg.up && !ncfg.tap.is_empty() && !(cfg!(unix) && config.sandbox.device_process) {
+            if ncfg.up && !ncfg.tap.is_empty() {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
                 // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
                 #[cfg(unix)]
@@ -487,9 +448,7 @@ pub(crate) fn build_virtio_devices(
                 }
                 #[cfg(not(unix))]
                 {
-                    // TAP (Linux /dev/net/tun) is unavailable; the slirp + TCP forwarder backend
-                    // above already gives the guest the 10.0.2.x network and host services.
-                    tracing::warn!(tap = %ncfg.tap, "virtio-net: TAP is Linux-only; using the in-process slirp backend");
+                    tracing::warn!(tap = %ncfg.tap, "virtio-net: TAP is Linux-only; no network data plane");
                 }
             }
             net = Some(nd);

@@ -511,32 +511,24 @@ pub struct Network {
     /// MAC address (e.g. `52:54:00:56:4d:01`). Empty = derived from the tap name.
     #[serde(default)]
     pub mac: String,
-    /// Real host TAP backend: interface name to open (empty = in-process loopback only).
+    /// Real host TAP backend: interface name to open (empty = no data plane; TAP is the only
+    /// in-process network backend, matching Cloud Hypervisor / QEMU `-netdev tap`).
     #[serde(default)]
     pub tap: String,
-    /// Attach the real TAP when `tap` is set (false = loopback only).
+    /// Attach the real TAP when `tap` is set (false = no data plane).
     #[serde(default)]
     pub up: bool,
     /// Virtio-net queue pairs (1..=8). >1 offers VIRTIO_NET_F_MQ and 2*pairs+1 queues (rx0,tx0,...,ctrl).
     #[serde(default = "default_queue_pairs")]
     pub queue_pairs: u16,
-    /// Data-plane back-end: "in-process" (default: ehyp's own virtio-net + slirp/TAP) or
-    /// "vhost-user" (queue kick/call handled by an external vhost-user-net process; requires
-    /// `[memory] backend = "memfd"` and `socket`).
+    /// Data-plane back-end: "in-process" (default: ehyp's own virtio-net + TAP; without a TAP the
+    /// NIC has no data plane), "vhost-user" (queue kick/call handled by an external vhost-user-net
+    /// process; requires `[memory] backend = "memfd"` and `socket`) or "vhost-kernel".
     #[serde(default = "default_net_backend")]
     pub backend: String,
     /// Unix socket of the vhost-user back-end (when `backend = "vhost-user"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
-    /// Static port forwards for the in-process slirp: `tcp:<guest_port>:<host>:<port>` or
-    /// `udp:<guest_port>:<host>:<port>` (e.g. `tcp:8080:127.0.0.1:80`).
-    #[serde(default)]
-    pub forward: Vec<String>,
-    /// Override the host DNS resolver used for guest queries to 10.0.2.3:53 (default: the host
-    /// resolver discovered automatically: the first nameserver in /etc/resolv.conf on Unix, or the
-    /// active DNS server from GetNetworkParams on Windows).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dns: Option<String>,
 }
 
 fn default_net_backend() -> String {
@@ -558,8 +550,6 @@ impl Default for Network {
             queue_pairs: 1,
             backend: default_net_backend(),
             socket: None,
-            forward: Vec::new(),
-            dns: None,
         }
     }
 }
@@ -637,7 +627,7 @@ pub struct SandboxConfig {
     #[serde(default)]
     pub strict: bool,
     /// P5 device process isolation: run the virtio-blk I/O backend and the virtio-net host-side
-    /// backend (slirp / TCP forwarder / TAP) in dedicated child processes instead of threads in the
+    /// backend in dedicated child processes instead of threads in the
     /// VMM process. Linux only; requires guest RAM backed by memfd (auto-selected for blk).
     /// Default false (in-process remains the default for latency and the OS regression matrix).
     #[serde(default)]
@@ -651,7 +641,7 @@ pub struct SandboxConfig {
     pub read_write: Vec<String>,
 }
 
-/// `[agent]`: where the in-VM slirp forwarder delivers the guest's reverse-agent connection.
+/// `[agent]`: reverse-agent connection target (used by vsock/evio channels).
 ///
 /// The guest always dials `10.0.2.2:47590` (or `172.30.0.1:47590`); this setting only changes the
 /// HOST side, so several VMs can point at distinct control-daemon ingresses (per-VM unix sockets
@@ -1682,36 +1672,6 @@ impl MachineConfig {
             if n.queue_pairs == 0 || n.queue_pairs > 8 {
                 anyhow::bail!("[network] queue_pairs must be between 1 and 8 (got {})", n.queue_pairs);
             }
-            for f in &n.forward {
-                let spec = f.trim();
-                let (proto, rest) = spec
-                    .split_once(':')
-                    .ok_or_else(|| anyhow::anyhow!("[network] forward {spec:?}: expected `tcp:<guest_port>:<host>:<port>` or `udp:...`"))?;
-                if proto != "tcp" && proto != "udp" {
-                    anyhow::bail!("[network] forward {spec:?}: protocol must be tcp or udp");
-                }
-                let mut it = rest.splitn(2, ':');
-                let gp: u16 = it
-                    .next()
-                    .and_then(|v| v.parse().ok())
-                    .ok_or_else(|| anyhow::anyhow!("[network] forward {spec:?}: bad guest port"))?;
-                if gp == 0 {
-                    anyhow::bail!("[network] forward {spec:?}: guest port 0 is not valid");
-                }
-                let host = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("[network] forward {spec:?}: missing host address"))?;
-                host.parse::<std::net::SocketAddr>()
-                    .map_err(|e| anyhow::anyhow!("[network] forward {spec:?}: bad host address {host:?}: {e}"))?;
-            }
-            if let Some(d) = &n.dns {
-                let ip: std::net::IpAddr = d
-                    .parse()
-                    .map_err(|e| anyhow::anyhow!("[network] dns {d:?}: {e}"))?;
-                if !ip.is_ipv4() {
-                    anyhow::bail!("[network] dns {d:?}: only IPv4 resolvers are supported");
-                }
-            }
             match n.backend.as_str() {
                 "in-process" => {}
                 "vhost-user" => {
@@ -1967,7 +1927,7 @@ impl MachineConfig {
         if let Some(n) = &self.network {
             if n.up && !n.tap.is_empty() {
                 anyhow::bail!(
-                    "[network] tap = {:?} / up = true requires Linux TAP (/dev/net/tun); not available on Windows. Use the in-process slirp backend (omit tap/up)",
+                    "[network] tap = {:?} / up = true requires Linux TAP (/dev/net/tun); not available on Windows",
                     n.tap
                 );
             }
@@ -2477,8 +2437,9 @@ cpu_vendor = "GenuineIntel"
 
     #[test]
     fn platform_validation_accepts_cross_platform_configs_on_windows() {
-        // microvm with slirp virtio-net + virtio-blk + serial console + TCP vsock + TCP agent
-        // forward: everything the Windows smoke exercises must pass the Windows rules.
+        // microvm with virtio-net + serial console + TCP vsock + TCP agent forward: everything the
+        // Windows smoke exercises must pass the Windows rules.
+        // (in-process slirp removed: [network] forward is no longer a config field)
         let toml = r#"
 machine = "microvm"
 hypervisor = "whpx"
@@ -2486,7 +2447,6 @@ kernel = "/k"
 work_dir = "/tmp"
 [network]
 device = "virtio-net"
-forward = ["tcp:8080:127.0.0.1:80"]
 [virtio.serial]
 enabled = true
 [[virtio.serial.port]]

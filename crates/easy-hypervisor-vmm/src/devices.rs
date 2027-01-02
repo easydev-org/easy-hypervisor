@@ -1427,7 +1427,7 @@ impl Devices {
                 d.pump_rx(&ctx.memory);
             }
         }
-        // Pump the PCI virtio-net's slirp TCP forwarder (pc machine): deliver host->guest data even
+        // Pump the PCI virtio-net's TAP/back-end poll (pc machine): deliver host->guest data even
         // when the guest is idle, so the reverse agent's replies reach it.
         // Fast path (q35 blk/seed/serial floods): only devices that declare a background poll
         // need the DMA view built for them. A q35 machine with just virtio-blk + NVMe was building

@@ -62,7 +62,7 @@ pub trait MmioVirtio: Send {
     fn wants_poll(&self) -> bool {
         false
     }
-    /// True when `pump_rx` can deliver host->guest frames (net tap/slirp/forwarder).
+    /// True when `pump_rx` can deliver host->guest frames (net TAP).
     fn wants_pump_rx(&self) -> bool {
         false
     }
