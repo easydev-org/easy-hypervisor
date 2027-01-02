@@ -981,36 +981,47 @@ pub(crate) fn pm_timer_ticks_clock(vm: &Arc<dyn crate::hv::Vm>) -> u32 {
     }
     let ticks = match clk {
         Some(c) if c > 0 => {
-            ((c as u128 * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
+            Some(((c as u128 * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF)
         }
-        _ => pm_timer_ticks(),
+        _ => None,
     };
-    // Monotonic floor: at most advance by host elapsed since the previous read, so a source
-    // hand-over (host-clock base -> guest clock) cannot jump backwards and stall a wait loop.
+    // Strictly monotonic PM timer with a 64-bit extended tick counter (QEMU: the PM timer is
+    // derived from QEMU_CLOCK_VIRTUAL, which never runs backwards). The old code kept only a
+    // 24-bit last value and compared `ticks - floor` as a 24-bit signed number: if the guest
+    // clock source (KVM_GET_CLOCK) froze for more than half the 24-bit range (~2.3 s at
+    // 3.579545 MHz), the advancing floor overtook the frozen value by >2^23 and the signed
+    // compare then treated the frozen ticks as "ahead", making the timer jump backwards by
+    // ~2.3 s — OVMF's AcpiTimerLib wait loop (port 0x608, bit 23 of end-now) hung (CI: serial
+    // stuck at 306 bytes, RIP in the wait helper).
+    // Model: advance a wall-clock floor by the real elapsed time (QEMU_CLOCK_VIRTUAL advances
+    // while the VM runs); if the guest clock offers a value slightly ahead of the floor (within
+    // 0.5 s), follow it so the timer and guest TSC stay in step. Anything else (frozen, behind,
+    // or a large jump) keeps the floor. Never backwards.
     {
         use std::sync::{Mutex, OnceLock};
-        static LAST: OnceLock<Mutex<(u32, std::time::Instant)>> = OnceLock::new();
-        let m = LAST.get_or_init(|| Mutex::new((ticks, std::time::Instant::now())));
+        static LAST: OnceLock<Mutex<(u64, std::time::Instant)>> = OnceLock::new();
+        let now = std::time::Instant::now();
+        let m = LAST.get_or_init(|| {
+            let init = ticks.map(|t| t as u64).unwrap_or_else(|| pm_timer_ticks() as u64);
+            Mutex::new((init, now))
+        });
         let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
-        let floor = st.0.wrapping_add(
-            ((st.1.elapsed().as_nanos() as u128 * 3_579_545u128 / 1_000_000_000u128) as u32)
-                & 0x00FF_FFFF,
-        ) & 0x00FF_FFFF;
-        // 24-bit wrapping signed compare: if `ticks` is BEHIND `floor` (bit 23 of the 24-bit
-        // difference set), keep the floor. Comparing as 32-bit signed broke at the 2^24 wrap:
-        // when floor wrapped past 0xFFFFFF while ticks was frozen just below it (KVM_GET_CLOCK
-        // not advancing), ticks - floor looked positive and the frozen ticks won -> the PM timer
-        // stopped advancing and OVMF's AcpiTimerLib wait loop (port 0x608, `bt eax,23`) hung
-        // (CI: serial stuck at 306 bytes, RIP 0x7ec5731c inside the wait helper).
-        let diff = ticks.wrapping_sub(floor) & 0x00FF_FFFF;
-        let out = if diff & 0x0080_0000 != 0 {
-            floor
-        } else {
-            ticks
+        let elapsed_ns = now.duration_since(st.1).as_nanos() as u64;
+        let elapsed_ticks = (elapsed_ns as u128 * 3_579_545u128 / 1_000_000_000u128) as u64;
+        let base = st.0.wrapping_add(elapsed_ticks);
+        let out64 = match ticks {
+            Some(t) => {
+                let base24 = (base & 0x00FF_FFFF) as u32;
+                let delta = t.wrapping_sub(base24) & 0x00FF_FFFF;
+                // 0.5 s tolerance (1.79M ticks) for the guest clock to lead the wall floor.
+                const TOL: u32 = 1_790_000;
+                if delta <= TOL { base.wrapping_add(delta as u64) } else { base }
+            }
+            None => base,
         };
-        st.0 = out;
-        st.1 = std::time::Instant::now();
-        out
+        st.0 = out64;
+        st.1 = now;
+        (out64 & 0x00FF_FFFF) as u32
     }
 }
 
