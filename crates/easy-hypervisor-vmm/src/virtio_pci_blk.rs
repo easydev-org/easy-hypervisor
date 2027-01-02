@@ -649,20 +649,18 @@ impl PciDeviceInfo for VirtioPciBlk {
         w.u8(self.device_status);
         w.u8(self.config_generation);
         w.bool(self.wce);
-        w.bool(self.msix.enable);
-        w.bool(self.msix.function_mask);
-        pc::write_msix(&mut w, &self.msix.table);
-        w.u32(self.msix.queue_vectors.len() as u32);
-        for v in &self.msix.queue_vectors { w.u16(*v); }
+        // Shared MSI-X snapshot state (virtio_pci_common::write_msix_state): config vector,
+        // enable, function mask, table, queue vectors, pending MSIs — same helper as the generic
+        // VirtioPci / virtio-net / virtio-gpu shells. A 0xA5 marker distinguishes this layout from
+        // the legacy blk layout (which wrote enable/mask/table/vectors/pending inline) so old
+        // EESNAP blobs still restore.
+        w.u8(0xA5);
+        pc::write_msix_state(&mut w, &self.msix);
         w.u16(self.num_queues);
         w.u16(self.queue_select);
         w.u32(self.queues.len() as u32);
         for q in &self.queues {
             pc::write_legacy_queue(&mut w, q.num, q.ready, q.desc, q.avail, q.used, q.last_avail, q.notify_off);
-        }
-        match self.msix.pending.first().copied() {
-            Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
-            None => w.u8(0),
         }
         w.u8(self.legacy_devfeat_read);
         w.u8(self.legacy_guestfeat_write);
@@ -699,35 +697,64 @@ impl PciDeviceInfo for VirtioPciBlk {
         let mut r = crate::snapshot::R::new(b);
         let (Some(dfs), Some(gfs), Some(df)) = (r.u32(), r.u32(), r.u64()) else { return false; };
         let (Some(ds), Some(cg)) = (r.u8(), r.u8()) else { return false; };
-        let (Some(wce), Some(me), Some(mfm)) = (r.bool(), r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix.table.clone();
-        if !pc::read_msix(&mut r, &mut table) { return false; }
-        let Some(nvec) = r.u32() else { return false; };
-        let mut qvecs = Vec::with_capacity(nvec as usize);
-        for _ in 0..nvec { let Some(v) = r.u16() else { return false; }; qvecs.push(v); }
-        let (Some(nq), Some(qs)) = (r.u16(), r.u16()) else { return false; };
-        let Some(nlen) = r.u32() else { return false; };
-        let mut qv = Vec::with_capacity(nlen as usize);
-        for _ in 0..nlen {
-            let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
-            qv.push(Queue { num, ready, desc, avail, used, last_avail, notify_off, ..Default::default() });
-        }
-        if qv.is_empty() { qv.push(Queue::default()); }
-        let Some(ph) = r.u8() else { return false; };
-        let pending_msi = if ph != 0 {
-            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
-            vec![(a, d)]
-        } else { Vec::new() };
-        let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
-        let (Some(lqs), Some(lpfn), Some(lisr)) = (r.u16(), r.u32(), r.u8()) else { return false; };
-        let (Some(lcv), Some(lqv)) = (r.u16(), r.u16()) else { return false; };
-        let (Some(lm), Some(gsi), Some(lirq), Some(lia)) = (r.bool(), r.u32(), r.bool(), r.bool()) else { return false; };
+        let Some(wce) = r.bool() else { return false; };
+        // Two layouts: current (0xA5 marker + shared MSI-X state via read_msix_state) and legacy
+        // (enable, mask, table, queue_vectors, queues, pending inline).
+        let msix_pos = r.1;
+        let shared = if r.u8() == Some(0xA5) {
+            pc::read_msix_state(&mut r, self.msix.table.len())
+        } else {
+            r = crate::snapshot::R::new(&b[msix_pos..]);
+            None
+        };
+        let (mc, me, mfm, table, qvecs, nq, qs, qv, pending_msi, ldr, lgw, lgf, lqs, lpfn, lisr, lcv, lqv, lm, gsi, lirq, lia) =
+            if let Some((mc, me, mfm, table, qvecs, pmsi)) = shared {
+                let (Some(nq), Some(qs)) = (r.u16(), r.u16()) else { return false; };
+                let Some(nlen) = r.u32() else { return false; };
+                let mut qv = Vec::with_capacity(nlen as usize);
+                for _ in 0..nlen {
+                    let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
+                    qv.push(Queue { num, ready, desc, avail, used, last_avail, notify_off, ..Default::default() });
+                }
+                if qv.is_empty() { qv.push(Queue::default()); }
+                let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
+                let (Some(lqs), Some(lpfn), Some(lisr)) = (r.u16(), r.u32(), r.u8()) else { return false; };
+                let (Some(lcv), Some(lqv)) = (r.u16(), r.u16()) else { return false; };
+                let (Some(lm), Some(gsi), Some(lirq), Some(lia)) = (r.bool(), r.u32(), r.bool(), r.bool()) else { return false; };
+                (mc, me, mfm, table, qvecs, nq, qs, qv, pmsi, ldr, lgw, lgf, lqs, lpfn, lisr, lcv, lqv, lm, gsi, lirq, lia)
+            } else {
+                let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
+                let mut table = self.msix.table.clone();
+                if !pc::read_msix(&mut r, &mut table) { return false; }
+                let Some(nvec) = r.u32() else { return false; };
+                let mut qvecs = Vec::with_capacity(nvec as usize);
+                for _ in 0..nvec { let Some(v) = r.u16() else { return false; }; qvecs.push(v); }
+                let (Some(nq), Some(qs)) = (r.u16(), r.u16()) else { return false; };
+                let Some(nlen) = r.u32() else { return false; };
+                let mut qv = Vec::with_capacity(nlen as usize);
+                for _ in 0..nlen {
+                    let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
+                    qv.push(Queue { num, ready, desc, avail, used, last_avail, notify_off, ..Default::default() });
+                }
+                if qv.is_empty() { qv.push(Queue::default()); }
+                let Some(ph) = r.u8() else { return false; };
+                let pending_msi = if ph != 0 {
+                    let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+                    vec![(a, d)]
+                } else { Vec::new() };
+                let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
+                let (Some(lqs), Some(lpfn), Some(lisr)) = (r.u16(), r.u32(), r.u8()) else { return false; };
+                let (Some(lcv), Some(lqv)) = (r.u16(), r.u16()) else { return false; };
+                let (Some(lm), Some(gsi), Some(lirq), Some(lia)) = (r.bool(), r.u32(), r.bool(), r.bool()) else { return false; };
+                (0xffff, me, mfm, table, qvecs, nq, qs, qv, pending_msi, ldr, lgw, lgf, lqs, lpfn, lisr, lcv, lqv, lm, gsi, lirq, lia)
+            };
         self.device_feature_select = dfs;
         self.guest_feature_select = gfs;
         self.driver_features = df;
         self.device_status = ds;
         self.config_generation = cg;
         self.wce = wce;
+        self.msix.config_vector = mc;
         self.msix.enable = me;
         self.msix.function_mask = mfm;
         self.msix.table = table;
