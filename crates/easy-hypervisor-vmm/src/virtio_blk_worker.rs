@@ -652,9 +652,15 @@ fn worker_main(
     let mut blk_signalled_used: u16 = 0;
     // Read once: envcfg::get takes the global cache mutex and clones a String per call, which was
     // a measurable per-pass cost on the qd1 hot path (QEMU has no such per-iteration lookup).
+    // QEMU's iothread default poll_max_ns is 32768, but only handlers that registered a poll
+    // callback (io_uring / host notifier) are polled and QEMU falls out of poll mode as soon as
+    // the io_uring fd monitor has ready work; measured on this host, 32us busy-polling the blk
+    // ring window made qd1 SLOWER (4K qd1 39k vs 64k with polling off) because the worker burns
+    // vCPU-shared CPU while the guest is waiting on the completion IRQ. Default 0 = off
+    // (EHYP_BLK_POLL_MAX_NS=32768 restores the poll window).
     let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
         .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(32_768);
+        .unwrap_or(0);
     // Shared avail-ring state for the ppoll-time check (QEMU virtio_queue_host_notifier_aio_poll:
     // `vq->vring.desc && !virtio_queue_empty(vq)`): bit 63 = ready && desc != 0, bits 48..63 =
     // avail ring GPA, bits 0..16 = next_avail. Written whenever the geometry changes or next_avail
@@ -761,6 +767,10 @@ fn worker_main(
                             && u16::from_le_bytes(b) != next_avail
                         {
                             have_work = true;
+                            // Drain the kick eventfd that posted this work so the next idle
+                            // wait blocks instead of waking on a stale kick (extra empty pass).
+                            let mut kb = [0u8; 8];
+                            unsafe { libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8) };
                             break;
                         }
                     }
@@ -985,6 +995,11 @@ fn worker_main(
                         if crate::hv::GuestMem::read_bytes(mem.as_ref(), avail + 2, &mut b).is_ok()
                             && u16::from_le_bytes(b) != next_avail
                         {
+                            // The kick that posted this work is still pending on notify_fd; drain
+                            // it now so the idle wait does not wake on a stale kick and run an
+                            // extra empty pass (one wasted busy-poll window per qd1 IO).
+                            let mut kb = [0u8; 8];
+                            unsafe { libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8) };
                             break;
                         }
                     }
