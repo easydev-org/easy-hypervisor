@@ -1367,6 +1367,11 @@ impl Xhci {
             }
             let trb_type = (trb[3] >> 10) & 0x3f;
             tracing::debug!(trb_type, dw0 = format!("{:#x}", trb[0]), dw1 = format!("{:#x}", trb[1]), dw3 = format!("{:#x}", trb[3]), "xhci: command");
+            if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                static CMN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = CMN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 400 { eprintln!("[xhci-cmd] #{} type={} slot={} dci={} dw0={:#x} dw1={:#x} dw3={:#x}", n, trb_type, (trb[3] >> 24) & 0xff, (trb[3] >> 16) & 0x1f, trb[0], trb[1], trb[3]); }
+            }
             let cc = self.handle_command(trb, trb_type, mem);
             // Post command completion event for real commands, carrying the real completion code.
             // PORT OF qemu xhci_process_commands: `event.slotid = slotid;` where slotid comes from
@@ -1780,6 +1785,20 @@ impl Xhci {
                             ep.pending_trb = None;
                         }
                         self.write_ep_in_context_state(slot, mem);
+                    } else if self.slots[slot].ep_out.as_ref().map(|e| e.ep_id) == Some(dci) {
+                        // Same for a bulk/control OUT endpoint: without this, after Windows resets
+                        // the OUT ring (ClearFeature HALT / Stop -> Set TR Dequeue) our ep_out.dequeue
+                        // stayed on the old ring address and process_ep_out spun forever on an empty
+                        // ring (WinPE usbstor stopped after its 82nd SCSI command: the Setup loading
+                        // animation never finished).
+                        if let Some(ep) = self.slots[slot].ep_out.as_mut() {
+                            if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                                eprintln!("[usbmsd-tr] ep_out SET_DEQUEUE {:#x} -> {:#x} dcs={}", ep.tr_dequeue, addr, dcs);
+                            }
+                            ep.tr_dequeue = addr;
+                            ep.dcs = dcs;
+                        }
+                        self.write_ep_context_state(slot, mem);
                     } else {
                         // Endpoint not tracked yet (e.g. EP_IN configured via an earlier path): adopt it so
                         // the report loop can use it.
@@ -2409,6 +2428,15 @@ impl Xhci {
     fn process_ep_out<M: GuestMem>(&mut self, slot: usize, mem: &M) {
         let dev = self.slots[slot].dev;
         let SlotDev::Msd(mi) = dev else { return };
+        if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+            static EN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = EN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 600 || (n % 5000 == 0) {
+                if let Some(ep) = self.slots[slot].ep_out.as_ref() {
+                    eprintln!("[usbmsd-tr] ep_out ENTRY #{} deq={:#x} dcs={}", n, ep.tr_dequeue, ep.dcs);
+                }
+            }
+        }
         loop {
             let (deq, dcs) = match &self.slots[slot].ep_out {
                 Some(ep) => (ep.tr_dequeue, ep.dcs),
@@ -2433,6 +2461,11 @@ impl Xhci {
                     if next == 0 {
                         return;
                     }
+                    if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                        static LKN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = LKN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 60 { eprintln!("[usbmsd-tr] OUT LINK at {:#x} -> {:#x} tc={} ccs_before={}", a, next, (t[3] & 2) != 0, ccs); }
+                    }
                     a = next;
                     if (t[3] & (1 << 1)) != 0 {
                         ccs = !ccs;
@@ -2441,14 +2474,25 @@ impl Xhci {
                     continue;
                 }
                 if (t[3] & 1 != 0) != ccs {
+                    if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                        static STALLN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = STALLN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 40 { eprintln!("[usbmsd-tr] OUT cycle-mismatch deq={:#x} dcs={} trb={:08x?} dw3={:#x}", a, ccs, t, t[3]); }
+                    }
                     break;
                 }
                 let ty = (t[3] >> 10) & 0x3f;
                 if chain.is_empty() && ty != TRB_NORMAL && ty != TRB_EVENT_DATA {
-                    // Nothing to do for other TRB types; skip.
-                    if let Some(ep) = self.slots[slot].ep_out.as_mut() {
-                        ep.tr_dequeue = a + 16;
-                        ep.dcs = ccs;
+                    // Reserved / zero TRB (cycle bit happened to match): this is an EMPTY ring slot,
+                    // not a transfer. Do NOT advance the dequeue over it: the ring is zero-filled
+                    // until the guest posts a new TRB (WinPE's usbstor clears its OUT ring after a
+                    // command and re-arms it with the next CBW). Advancing over zeros made the
+                    // endpoint lap the whole ring forever (9000+ "MSD OUT chain empty" events, dcs
+                    // toggling at the LINK TRB) and the Setup loading animation never finished.
+                    if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                        static SKIPN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = SKIPN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 20 { eprintln!("[usbmsd-tr] OUT reserved/zero TRB at deq={:#x} dcs={} ty={}", a, ccs, ty); }
                     }
                     break;
                 }
@@ -2461,10 +2505,10 @@ impl Xhci {
             if chain.is_empty() {
                 if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
                     let n = self.msd_trace_count.get();
-                    if n < 300 {
+                    if n < 200000 {
                         self.msd_trace_count.set(n + 1);
                         let t = Self::read_trb(mem, deq);
-                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD OUT chain empty");
+                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD OUT chain empty"); eprintln!("[usbmsd-tr] slot={} MSD OUT chain empty deq={:#x} dcs={} trb={:08x?} ep_deq={:#x}", slot, deq, dcs, t, self.slots[slot].ep_out.as_ref().map(|e| e.tr_dequeue).unwrap_or(0));
                     }
                 }
                 return;
@@ -2480,6 +2524,14 @@ impl Xhci {
                     if mem.read_bytes(buf, &mut data).is_err() {
                         return;
                     }
+                    if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                        static TRN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = TRN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 140 {
+                            let head: Vec<u8> = data.iter().take(16).copied().collect();
+                            eprintln!("[usbmsd-tr] chain NORMAL trb={:#x} ty={} len={} buf={:#x} data_head={:02x?} chain_len={}", addr, ty, len, buf, head, chain.len());
+                        }
+                    }
                     let accepted = if let Some(m) = self.msds.get_mut(mi) {
                         m.feed_out(&data)
                     } else {
@@ -2489,7 +2541,7 @@ impl Xhci {
                         let n = self.msd_trace_count.get();
                         if n < 300 {
                             self.msd_trace_count.set(n + 1);
-                            tracing::debug!(slot, cdb = format!("{:02x?}", &data[15..27]), "xhci: MSD CBW");
+                            tracing::debug!(slot, cdb = format!("{:02x?}", &data[15..27]), "xhci: MSD CBW"); eprintln!("[usbmsd-tr] slot={} CBW cdb={:02x?}", slot, &data[15..27]);
                         }
                     }
                     total = total.saturating_add(accepted as u32);
@@ -2523,6 +2575,11 @@ impl Xhci {
             ];
             self.post_event_ir(ir, ev, mem);
             if let Some(ep) = self.slots[slot].ep_out.as_mut() {
+                if crate::envcfg::flag("EHYP_TRACE_USBMSD") {
+                    static WN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 100 { eprintln!("[usbmsd-tr] ep_out ADVANCE(completion) {:#x} -> {:#x} dcs={}", ep.tr_dequeue, last_addr + 16, ccs); }
+                }
                 ep.tr_dequeue = last_addr + 16;
                 ep.dcs = ccs;
             }
@@ -2828,7 +2885,7 @@ impl Xhci {
                     if n < 4 {
                         self.msd_empty_trace.set(n + 1);
                         let t = Self::read_trb(mem, deq);
-                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD IN chain empty");
+                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD IN chain empty"); eprintln!("[usbmsd-tr] slot={} MSD IN chain empty deq={:#x} dcs={}", slot, deq, dcs);
                     }
                 }
                 return;
@@ -2899,7 +2956,7 @@ impl Xhci {
                 let n = self.msd_trace_count.get();
                 if n < 300 {
                     self.msd_trace_count.set(n + 1);
-                    tracing::debug!(slot, deq = format!("{:#x}", deq), n, ev_len, ccode, "xhci: MSD IN event");
+                    tracing::debug!(slot, deq = format!("{:#x}", deq), n, ev_len, ccode, "xhci: MSD IN event"); eprintln!("[usbmsd-tr] slot={} MSD IN event n={} ev_len={} ccode={}", slot, n, ev_len, ccode);
                 }
             }
             self.post_event_ir(ir, ev, mem);

@@ -99,7 +99,7 @@ impl UsbMsd {
 
         let (data, ok) = self.scsi_command(&cdb, data_len as usize);
         if !ok && crate::envcfg::flag("EHYP_TRACE_USBMSD") {
-            tracing::info!(cdb = format!("{:02x?}", &cdb[..12]), data_len, dir_in, "usb_msd: CHECK CONDITION");
+            eprintln!("[usbmsd-tr] CHECK CONDITION cdb={:02x?} len={} dir_in={}", &cdb[..12], data_len, dir_in);
         }
         if !ok {
             // CHECK CONDITION: status 1 in the CSW, sense key in REQUEST SENSE.

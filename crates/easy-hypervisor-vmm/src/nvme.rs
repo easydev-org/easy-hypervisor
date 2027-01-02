@@ -402,7 +402,10 @@ impl PciDeviceInfo for Nvme {
         if self.intx_asserted {
             (true, false)
         } else {
-            (false, false)
+            // Deassert: report the drop to the caller when the line was previously driven high.
+            // Without this the GIC SPI stayed asserted after INTMC/CQ-doorbell acknowledge
+            // (interrupt storm once INTx is used, e.g. Windows stornvme with no MSI-X exposed).
+            (false, true)
         }
     }
     fn intx_level(&self) -> bool {

@@ -69,13 +69,46 @@ fn build_arm_pci(
     // returned to the caller so the VNC/ctrl input path can feed it.
     #[cfg(feature = "dev-xhci")]
     let mut hid_queue = None;
+    // NVMe target disk (second `disks` entry, e.g. the Windows install target): WinPE has no
+    // virtio-blk/virtio-scsi driver but ships inbox stornvme.sys. Placed on 0:7.0 with INTx routed
+    // through _PRT link L003 -> GIC SPI 38 (dev+pin)%4 = 3 (requires irq.allow_intx_fallback = true,
+    // since nvme.rs has no MSI-X capability and the Windows PCI bus driver then falls back to INTx).
+    #[cfg(feature = "dev-nvme")]
+    if let Some(d) = config.resolved_disks().get(1).cloned() {
+        let f = crate::diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+            .map_err(|e| VmmError::Load(format!("open nvme disk {}: {e}", d.path)))?;
+        let gsi = 35 + ((7u32 + 0) % 4); // _PRT link L003 -> SPI 38
+        br.add(
+            0,
+            7,
+            0,
+            Box::new(crate::nvme::Nvme::new(f, gsi).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
+        );
+        tracing::info!(path = %d.path, gsi, "arm pci: NVMe (install target) at 0:7.0");
+    }
     #[cfg(feature = "dev-xhci")]
     if config.input.xhci {
-        let xhci = crate::xhci::Xhci::with_ports(config.input.xhci_ports);
+        // Optional USB mass-storage devices (CD-ROMs / disks): the Windows PE environment has
+        // inbox usbstor.sys + cdrom.sys (no virtio-scsi driver), so the Win11 installer media can
+        // be exposed through xHCI USB storage in addition to (or instead of) virtio-scsi.
+        let mut msds: Vec<crate::usb_msd::UsbMsd> = Vec::new();
+        for cd in config.usb_cdroms.iter() {
+            tracing::info!(path = %cd, "opening USB mass-storage CD-ROM (arm xhci)");
+            let f = crate::diskfile::open_disk(cd, true, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open usb cdrom {cd}: {e}")))?;
+            msds.push(crate::usb_msd::UsbMsd::new(f, 2048, true));
+        }
+        for ud in config.usb_disks.iter() {
+            tracing::info!(path = %ud, "opening USB mass-storage disk (arm xhci)");
+            let f = crate::diskfile::open_disk(ud, false, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open usb disk {ud}: {e}")))?;
+            msds.push(crate::usb_msd::UsbMsd::new(f, 512, false));
+        }
+        let xhci = crate::xhci::Xhci::with_storage(config.input.xhci_ports, msds);
         hid_queue = Some(xhci.hid_queue());
         // 0:3.0 pin INTA -> (3+0)%4 = 3 -> link L003 -> GIC SPI 38.
         br.add(0, 3, 0, Box::new(xhci));
-        tracing::info!("arm pci: xHCI USB controller (keyboard + tablet) at 0:3.0");
+        tracing::info!(usb_cdroms = config.usb_cdroms.len(), usb_disks = config.usb_disks.len(), "arm pci: xHCI USB controller (keyboard + tablet) at 0:3.0");
     }
     #[cfg(not(feature = "dev-xhci"))]
     if config.input.xhci {
