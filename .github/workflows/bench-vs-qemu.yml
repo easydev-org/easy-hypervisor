@@ -27,6 +27,10 @@ on:
         description: "extra KEY=VALUE env for ehyp runs (comma-separated, e.g. EHYP_NET_TIMING=1)"
         required: false
         default: ""
+      cpu_model:
+        description: "CPU model for both VMMs: skylake-client-v4 (default), epyc-rome-v3, x86-64-v3, host, or a comma-separated list to sweep several models"
+        required: false
+        default: ""
   push:
     paths:
       - ".github/workflows/bench-vs-qemu.yml"
@@ -119,19 +123,25 @@ jobs:
             IFS=',' read -ra ENVS <<< "${{ github.event.inputs.ehyp_env }}"
             for kv in "${ENVS[@]}"; do DIAG_ARGS="$DIAG_ARGS --ehyp-env $kv"; done
           fi
+          CPU_ARGS=""
+          CPU_MODELS_LABEL="${{ github.event.inputs.cpu_model }}"
+          if [ -n "$CPU_MODELS_LABEL" ]; then
+            CPU_ARGS="--cpu-model $CPU_MODELS_LABEL"
+          fi
           python3 -u bench/ci/bench_native.py \
             --disk "$RUNNER_TEMP/bench/disk.raw" \
             --ehyp "$EHYP_BIN" \
             --rounds "$ROUNDS" \
             --timeout 300 \
+            $CPU_ARGS \
             $DIAG_ARGS \
             --work "$RUNNER_TEMP/bench/work" \
             --out "$RUNNER_TEMP/bench/summary.json" | tee "$RUNNER_TEMP/bench/summary.txt"
           {
-            echo "## ehyp vs QEMU (same GitHub-hosted runner, Skylake-Client-v4, Linux native virtio)"
+            echo "## ehyp vs QEMU (same GitHub-hosted runner, CPU models: ${CPU_MODELS_LABEL:-skylake-client-v4}, Linux native virtio)"
             echo
             echo '```'
-            sed -n '/=== medians/,$p' "$RUNNER_TEMP/bench/summary.txt"
+            grep -aE '^(##### cpu_model=|=== medians|metric |[a-z0-9_]+ +[0-9])' "$RUNNER_TEMP/bench/summary.txt" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

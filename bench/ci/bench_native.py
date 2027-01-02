@@ -30,6 +30,22 @@ METRICS = [
 ]
 
 
+# CPU model names accepted by --cpu-model. ehyp uses the config name (`cpu = "..."`), QEMU gets
+# the equivalent -cpu model (x86-64-v3 is ehyp's psABI baseline modelled after Haswell no-TSX).
+CPU_MODELS = {
+    "skylake-client-v4": "Skylake-Client-v4",
+    "epyc-rome-v3": "EPYC-Rome-v3",
+    "x86-64-v3": "Haswell-noTSX",
+    "host": "host",
+}
+
+
+def qemu_cpu_for(model):
+    if model in CPU_MODELS:
+        return CPU_MODELS[model]
+    return model
+
+
 def find_ovmf():
     code = vars_ = None
     for d in ("/usr/share/OVMF", "/usr/share/ovmf", "/usr/share/qemu"):
@@ -59,8 +75,9 @@ def combined_ovmf(code_path, vars_path, out):
     return str(out)
 
 
-def ehyp_toml(work, disk, code, vars_, vport_console, vport_fileos, serial):
-    return f'''machine = "q35"
+def ehyp_toml(work, disk, code, vars_, vport_console, vport_fileos, serial, cpu_model=None):
+    cpu_line = f'\ncpu = "{cpu_model}"' if cpu_model else ""
+    return f'''machine = "q35"{cpu_line}
 memory_mib = 2048
 vcpus = 1
 work_dir = "{work}/wd"
@@ -113,9 +130,9 @@ backend = "file:{vport_fileos}"
 '''
 
 
-def qemu_cmd(qemu, work, disk, ovmf_combined, vport_console, vport_fileos, serial):
+def qemu_cmd(qemu, work, disk, ovmf_combined, vport_console, vport_fileos, serial, cpu_model=None):
     return [
-        qemu, "-enable-kvm", "-cpu", "Skylake-Client-v4", "-m", "2048", "-smp", "1",
+        qemu, "-enable-kvm", "-cpu", qemu_cpu_for(cpu_model or "skylake-client-v4"), "-m", "2048", "-smp", "1",
         "-machine", "q35", "-bios", ovmf_combined,
         "-drive", f"file={disk},if=none,format=raw,id=hd0,aio=io_uring",
         "-object", "iothread,id=io0",
@@ -195,11 +212,11 @@ def run_once(vmm, args, workroot, round_idx, extra_env=None):
     t0 = time.time()
     if vmm == "ehyp":
         shutil.copyfile(args.ovmf_vars, work / "vars.fd")
-        toml = ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial)
+        toml = ehyp_toml(work, disk, args.ovmf_code, work / "vars.fd", vp_c, vp_f, serial, args.cpu_model)
         (work / "machine.toml").write_text(toml)
         cmd = [args.ehyp, "run", "--config", str(work / "machine.toml")]
     else:
-        cmd = qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial)
+        cmd = qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial, args.cpu_model)
     env = dict(os.environ)
     if vmm == "ehyp" and extra_env:
         env.update(extra_env)
@@ -232,33 +249,14 @@ def run_once(vmm, args, workroot, round_idx, extra_env=None):
     return m
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--disk", required=True)
-    ap.add_argument("--ehyp", default="dist/ehyp")
-    ap.add_argument("--qemu", default="qemu-system-x86_64")
-    ap.add_argument("--ovmf-code", default=None)
-    ap.add_argument("--ovmf-vars", default=None)
-    ap.add_argument("--rounds", type=int, default=3)
-    ap.add_argument("--timeout", type=int, default=300)
-    ap.add_argument("--work", default=None)
-    ap.add_argument("--out", default=None)
-    ap.add_argument("--ehyp-env", action="append", default=[], metavar="K=V",
-                    help="extra env for the ehyp run (diagnostics), repeatable")
-    args = ap.parse_args()
-    code, vars_ = args.ovmf_code, args.ovmf_vars
-    if not code or not vars_:
-        c2, v2 = find_ovmf()
-        code = code or c2
-        vars_ = vars_ or v2
-    if not code or not vars_:
-        sys.exit(f"OVMF not found (code={code} vars={vars_})")
-    args.ovmf_code, args.ovmf_vars = code, vars_
+def run_model(args, code, vars_, model):
+    """Run interleaved ehyp/qemu rounds for one CPU model and print its median table."""
+    args.cpu_model = model
+    label = model or "skylake-client-v4"
     workroot = pathlib.Path(args.work or tempfile.mkdtemp(prefix="bench-native-"))
     workroot.mkdir(parents=True, exist_ok=True)
     args.ovmf_qemu = combined_ovmf(code, vars_, workroot / "qemu-ovmf.fd")
-    print(f"ehyp={args.ehyp} qemu={args.qemu} code={code} vars={vars_} work={workroot}", flush=True)
-
+    print(f"\n##### cpu_model={label}  ehyp={args.ehyp} qemu={args.qemu} work={workroot}", flush=True)
     ehyp_extra_env = dict(x.split("=", 1) for x in args.ehyp_env if "=" in x)
     results = {"ehyp": [], "qemu": []}
     for r in range(args.rounds):
@@ -267,10 +265,9 @@ def main():
             results[vmm].append(m)
             print(f"round {r} {vmm}: done={m.get('_done')} wall={m['_wall_s']}s " +
                   " ".join(f"{k}={m[k]}" for k in METRICS if k in m), flush=True)
-
-    print("\n=== medians (same-runner, interleaved rounds) ===")
+    print(f"\n=== medians (same-runner, interleaved rounds, cpu_model={label}) ===")
     print(f"{'metric':<16}{'ehyp':>12}{'qemu':>12}{'ratio':>9}  (n_ehyp, n_qemu)")
-    summary = {"rounds": args.rounds, "ehyp": [], "qemu": [], "medians": {}}
+    summary = {"rounds": args.rounds, "cpu_model": label, "ehyp": [], "qemu": [], "medians": {}}
     summary["ehyp"] = [{k: v for k, v in m.items() if not k.startswith("_")} for m in results["ehyp"]]
     summary["qemu"] = [{k: v for k, v in m.items() if not k.startswith("_")} for m in results["qemu"]]
     for k in METRICS:
@@ -282,8 +279,57 @@ def main():
         ratio = (ma / mb) if mb else float("nan")
         summary["medians"][k] = {"ehyp": ma, "qemu": mb, "ratio": round(ratio, 3)}
         print(f"{k:<16}{ma:>12.1f}{mb:>12.1f}{ratio:>8.2f}x  ({len(a)}, {len(b)})")
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--disk", required=True)
+    ap.add_argument("--ehyp", default="dist/ehyp")
+    ap.add_argument("--qemu", default="qemu-system-x86_64")
+    ap.add_argument("--ovmf-code", default=None)
+    ap.add_argument("--ovmf-vars", default=None)
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--work", default=None)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--cpu-model", default=None,
+                    help="CPU model for both VMMs: skylake-client-v4 | epyc-rome-v3 | x86-64-v3 | host, "
+                         "or a comma-separated list to run several models in sequence "
+                         "(default: skylake-client-v4, the ehyp default)")
+    ap.add_argument("--ehyp-env", action="append", default=[], metavar="K=V",
+                    help="extra env for the ehyp run (diagnostics), repeatable")
+    args = ap.parse_args()
+    code, vars_ = args.ovmf_code, args.ovmf_vars
+    if not code or not vars_:
+        c2, v2 = find_ovmf()
+        code = code or c2
+        vars_ = vars_ or v2
+    if not code or not vars_:
+        sys.exit(f"OVMF not found (code={code} vars={vars_})")
+    args.ovmf_code, args.ovmf_vars = code, vars_
+    models = [m.strip() for m in (args.cpu_model or "").split(",") if m.strip()]
+    if not models:
+        models = [None]
+    for m in models:
+        if m is not None and m not in CPU_MODELS:
+            sys.exit(f"unknown --cpu-model {m!r} (known: {', '.join(CPU_MODELS)})")
+    base_work = args.work
+    if len(models) > 1 and args.work:
+        args.work = str(pathlib.Path(args.work) / "skylake-client-v4")
+    summaries = []
+    for i, m in enumerate(models):
+        if len(models) > 1:
+            if args.work:
+                args.work = str(pathlib.Path(base_work) / (m or "skylake-client-v4"))
+            else:
+                args.work = None
+        s = run_model(args, code, vars_, m)
+        summaries.append(s)
+        args.work = base_work
     if args.out:
-        pathlib.Path(args.out).write_text(json.dumps(summary, indent=2))
+        out = summaries[0] if len(summaries) == 1 else {"models": summaries}
+        pathlib.Path(args.out).write_text(json.dumps(out, indent=2))
         print("wrote", args.out)
 
 
