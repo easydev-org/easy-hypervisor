@@ -1021,7 +1021,23 @@ pub(crate) fn pm_timer_ticks_clock(vm: &Arc<dyn crate::hv::Vm>) -> u32 {
         };
         st.0 = out64;
         st.1 = now;
-        (out64 & 0x00FF_FFFF) as u32
+        let out24 = (out64 & 0x00FF_FFFF) as u32;
+        if crate::envcfg::flag("EHYP_PM_DIAG") {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            static LAST: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u32)>> = std::sync::OnceLock::new();
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let m = LAST.get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0)));
+            if let Ok(mut g) = m.lock() {
+                if g.0.elapsed().as_millis() >= 1000 {
+                    let prev = g.1;
+                    let d = out24.wrapping_sub(prev) & 0x00FF_FFFF;
+                    eprintln!("PM_OUT reads={} out={} delta={} clk={:?}", n, out24, d, clk);
+                    *g = (std::time::Instant::now(), out24);
+                }
+            }
+        }
+        out24
     }
 }
 
