@@ -35,6 +35,10 @@ on:
         description: "also run Cloud Hypervisor v55 on the same guest disk (block+rng only; CH has no user-net/GPU/snd/serial)"
         required: false
         default: "0"
+      tap:
+        description: "run all VMMs with a TAP NIC inside a fresh user+net namespace (ehyp/QEMU/CH all get eth0; netbench/netrx work without DHCP)"
+        required: false
+        default: "0"
   push:
     paths:
       - ".github/workflows/bench-vs-qemu.yml"
@@ -132,12 +136,17 @@ jobs:
           if [ -n "$CPU_MODELS_LABEL" ]; then
             CPU_ARGS="--cpu-model $CPU_MODELS_LABEL"
           fi
+          TAP_ARGS=""
+          if [ "${{ github.event.inputs.tap || '0' }}" = "1" ]; then
+            TAP_ARGS="--tap"
+          fi
           python3 -u bench/ci/bench_native.py \
             --disk "$RUNNER_TEMP/bench/disk.raw" \
             --ehyp "$EHYP_BIN" \
             --rounds "$ROUNDS" \
             --timeout 300 \
             $CPU_ARGS \
+            $TAP_ARGS \
             $DIAG_ARGS \
             --work "$RUNNER_TEMP/bench/work" \
             --out "$RUNNER_TEMP/bench/summary.json" | tee "$RUNNER_TEMP/bench/summary.txt"
@@ -173,6 +182,10 @@ jobs:
             python3 bench/ci/extract_esp.py "$RUNNER_TEMP/bench/disk.raw" "$RUNNER_TEMP/bench/esp"
           fi
           ls -la "$RUNNER_TEMP/bench/esp"
+          CH_TAP_ARGS=""
+          if [ "${{ github.event.inputs.tap || '0' }}" = "1" ]; then
+            CH_TAP_ARGS="--tap"
+          fi
           python3 -u bench/ci/bench_ch.py \
             --disk "$RUNNER_TEMP/bench/disk.raw" \
             --ehyp "$EHYP_BIN" \
@@ -181,6 +194,7 @@ jobs:
             --initramfs "$RUNNER_TEMP/bench/esp/initrd.cpio.gz" \
             --rounds "$ROUNDS" \
             --timeout 300 \
+            $CH_TAP_ARGS \
             --work "$RUNNER_TEMP/bench/work-ch" \
             --out "$RUNNER_TEMP/bench/summary-ch.json" | tee "$RUNNER_TEMP/bench/summary-ch.txt"
           {

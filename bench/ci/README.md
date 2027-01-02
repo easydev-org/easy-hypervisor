@@ -43,3 +43,12 @@ which hosted runners lack) and no in-process virtio-gpu/snd/input/serial ports, 
 
 Trigger: `gh workflow run bench-vs-qemu.yml -R easydev-org/easy-hypervisor --ref feat/evio -f rounds=3 -f ch_compare=1`.
 Local: `python3 bench/ci/bench_ch.py --disk disk.raw --ehyp dist/ehyp --ch ch-static --kernel vmlinuz --initramfs initrd.cpio.gz --rounds 3`.
+
+## TAP mode (`--tap` / `tap=1`)
+
+With ehyp's in-process slirp/NAT backend removed, the network comparison is TAP for every VMM.
+`--tap` runs each VMM inside `unshare -Urn` where a wrapper creates `bentap0` + bridge `benbr0`
+(root in the user namespace can do TUNSETIFF; no host CAP_NET_ADMIN needed — verified on this
+host). ehyp uses `[network] tap = "bentap0"` + `up = true`, QEMU `-netdev tap,ifname=bentap0`,
+Cloud Hypervisor `--net tap=bentap0,…`. `netbench`/`netrx` only use AF_PACKET, so the bridge
+needs no DHCP server. Trigger: `gh workflow run bench-vs-qemu.yml -f rounds=3 -f tap=1 -f ch_compare=1`.
